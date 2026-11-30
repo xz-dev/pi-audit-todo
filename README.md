@@ -56,6 +56,10 @@ The owner remembers the unverified question on that branch. Later checks, includ
 
 Deletion or reactivation by audit requires a narrow, explicit user instruction issued for the existing task, e.g. `Delete TODO #7` or `Mark #7 in_progress`. Completion requires a matching user directive or an explicit whole-item report such as `Task #7 completed`. The normal `todo` tool remains available for direct, user-directed bookkeeping. A model judgment is not independent verification of completion. Keep sensitive files outside the permitted scope; a remote model can process the fork’s inherited context.
 
-## Source and license
+## Development
 
-[Source and tests](https://github.com/xz-dev/pi-audit-todo/tree/source) retain the upstream monorepo layout. The default branch is the installable projection of `packages/rpiv-todo`; `.downstream-source` identifies the exact upstream and patches. See [MAINTAIN.md](MAINTAIN.md) for rebuild instructions. The board is based on [juicesharp/rpiv-mono](https://github.com/juicesharp/rpiv-mono). [MIT](LICENSE), with upstream and downstream notices retained.
+This repository is the project: the package source, documentation, and history all live here on the default branch. Issues and pull requests are welcome. The board design continues the TODO board from [juicesharp/rpiv-mono](https://github.com/juicesharp/rpiv-mono) as an independent project; it does not track or rebuild against upstream.
+
+## License
+
+[MIT](LICENSE). Copyright notices for both the original upstream author and this project's author are retained in the license file.
