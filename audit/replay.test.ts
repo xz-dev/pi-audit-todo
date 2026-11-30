@@ -1,0 +1,320 @@
+import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import { expect, it } from "vitest";
+import { createActivityDomain } from "./activity.ts";
+import {
+	ANSWER_ENTRY,
+	activeEvidenceAfter,
+	activeGroup,
+	activeIds,
+	CLOCK_ENTRY,
+	collectTargets,
+	dueItems,
+	REVIEW_ENTRY,
+	replayAudit,
+	SETTLED_ENTRY,
+	WORK_LIMIT_MS,
+} from "./history.ts";
+
+it("counts each ordinary tool turn only after all its own results close it", () => {
+	const message = (id: string, value: SessionMessageEntry["message"]): SessionMessageEntry => ({
+		id,
+		parentId: null,
+		timestamp: "",
+		type: "message",
+		message: value,
+	});
+	const turn = (id: string, calls: string[], stopReason: "toolUse" | "stop" = "toolUse") =>
+		message(id, {
+			role: "assistant",
+			stopReason,
+			timestamp: 0,
+			content: calls.map((call) => ({ type: "toolCall", id: call, name: "wait", arguments: {} })),
+		} as SessionMessageEntry["message"]);
+	const result = (id: string, call: string) =>
+		message(id, {
+			role: "toolResult",
+			toolCallId: call,
+			toolName: "wait",
+			content: [],
+			isError: false,
+			timestamp: 0,
+		});
+	const partial = [turn("batch", ["first", "second"]), result("one-result", "first")];
+	expect(replayAudit(partial)).toMatchObject({ loops: 0, hasOpenLoop: true });
+	const laterOpen = [...partial, turn("later", ["third"], "stop")];
+	expect(replayAudit(laterOpen).loops).toBe(0);
+	const later = [...laterOpen, result("later-result", "third")];
+	expect(replayAudit(later)).toMatchObject({ loops: 1, hasOpenLoop: true });
+	const closed = [...later, result("last-result", "second"), result("duplicate-result", "second")];
+	expect(replayAudit(closed)).toMatchObject({ loops: 2, hasOpenLoop: false });
+});
+
+it("reads nested native commits once and ignores old tool results and unrelated branch receipts", () => {
+	const task = { id: 1, subject: "Nested task", status: "pending" };
+	const nested = {
+		id: "n",
+		parentId: null,
+		timestamp: "",
+		type: "custom",
+		customType: "rpiv-todo-state",
+		data: { action: "create", tasks: [task], nextId: 2 },
+	} as const;
+	const delayed = {
+		id: "t",
+		parentId: "n",
+		timestamp: "",
+		type: "message",
+		message: {
+			role: "toolResult",
+			toolName: "todo",
+			isError: false,
+			details: nested.data,
+			content: [],
+			toolCallId: "call",
+			timestamp: 0,
+		},
+	} as SessionEntry;
+	const active = { ...nested, id: "a", data: { ...nested.data, tasks: [{ ...task, status: "in_progress" }] } };
+	const clock = { ...nested, id: "clock", customType: CLOCK_ENTRY, data: WORK_LIMIT_MS + 1 };
+	const review = {
+		...nested,
+		id: "r",
+		customType: REVIEW_ENTRY,
+		data: [{ id: 1, revision: "a", workMs: WORK_LIMIT_MS + 1, loops: 0 }],
+	};
+	const left = replayAudit([nested, active, delayed, clock, review]);
+	expect(left.items.get(1)).toMatchObject({ created: "n", revision: "a" });
+	expect(activeIds(left)).toEqual([1]);
+	expect(dueItems(left, left.workMs)).toEqual([]);
+	const right = replayAudit([nested, delayed, clock, review]);
+	expect(activeIds(right)).toEqual([]);
+	expect(right.reviews.size).toBe(0);
+	expect(dueItems(right, right.workMs).map((x) => x.task.id)).toEqual([1]);
+});
+
+it("keeps active cutoffs branch-local across edits and resets them only on a new active period", () => {
+	const entry = (id: string, customType: string, data: unknown): SessionEntry => ({
+		id,
+		parentId: null,
+		timestamp: "",
+		type: "custom",
+		customType,
+		data,
+	});
+	const state = (id: string, status: "pending" | "in_progress", description = "", action = "update") =>
+		entry(id, "rpiv-todo-state", {
+			action,
+			nextId: 2,
+			tasks: action === "clear" ? [] : [{ id: 1, subject: "Build", status, description }],
+		});
+	const review = (id: string, revision: string, evidenceCutoff?: string) =>
+		entry(id, REVIEW_ENTRY, [{ id: 1, revision, loops: 0, workMs: 0, evidenceCutoff }]);
+	const pending = state("create", "pending");
+	const active = state("active", "in_progress");
+	const legacy = review("legacy", "active");
+	const edited = state("edited", "in_progress", "metadata changed");
+	const anchor = entry("anchor", CLOCK_ENTRY, 10);
+	const fresh = review("new", "edited", "anchor");
+	const initial = [pending, active, legacy, edited];
+	const cutoff = (branch: SessionEntry[]) => {
+		const item = replayAudit(branch).items.get(1)!;
+		return activeEvidenceAfter(item, new Map(branch.map(({ id }, index) => [id, index])));
+	};
+	expect(replayAudit(initial).items.get(1)).toMatchObject({ activeSince: "active", revision: "edited" });
+	expect(cutoff(initial)).toBe("legacy");
+	const branch = [...initial, anchor, fresh];
+	expect(cutoff(branch)).toBe("anchor");
+	expect(cutoff([...initial, fresh])).toBeUndefined(); // A discarded anchor is not usable.
+	expect(cutoff([...initial, anchor, review("other", "other-revision", "anchor")])).toBe("legacy");
+	expect(cutoff([...branch, state("wait", "pending"), state("resume", "in_progress")])).toBe("resume");
+	expect(cutoff([...branch, state("clear", "pending", "", "clear"), state("reused", "in_progress")])).toBe("reused");
+});
+
+it("replays only branch-local activation demand, coverage and the admitted original evidence frontier", () => {
+	const entry = (id: string, customType: string, data: unknown): SessionEntry => ({
+		id,
+		parentId: null,
+		timestamp: "",
+		type: "custom",
+		customType,
+		data,
+	});
+	const board = (
+		id: string,
+		tasks: { id: number; status: string; subject: string; blockedBy?: number[] }[],
+		action = "update",
+	) => entry(id, "rpiv-todo-state", { action, nextId: 3, tasks });
+	const settled = (id: string, ids: number[], track?: boolean) =>
+		entry(id, SETTLED_ENTRY, { generation: "initial", ids, track });
+	const text = (id: string) =>
+		({
+			id,
+			parentId: null,
+			timestamp: "",
+			type: "message",
+			message: {
+				role: "assistant",
+				timestamp: 0,
+				stopReason: "stop",
+				content: [{ type: "text", text: "Original progress." }],
+			},
+		}) as SessionEntry;
+	const first = { id: 1, status: "in_progress", subject: "First" };
+	const waiting = { id: 2, status: "in_progress", subject: "Second", blockedBy: [1] };
+	const both = board("both", [first, waiting]);
+	const saved = [board("first", [first]), settled("legacy", [1])];
+	const fork = [...saved, both];
+	// Old settled markers never fabricate work (nor accepted evidence).
+	const legacy = replayAudit([...fork, settled("legacy-pair", [1, 2])]);
+	expect([...legacy.activations]).toEqual([]);
+	expect(legacy.reviews.size).toBe(0);
+	const branch = [...fork, settled("malformed-group", [2, 2], true), settled("tracked", [1, 2], true), text("seen")];
+	const pending = replayAudit(branch);
+	expect(activeGroup(pending)).toEqual([
+		[1, "first"],
+		[2, "both"],
+	]);
+	expect([...pending.activations]).toEqual([2]);
+	expect([...collectTargets(pending, 0).concurrent]).toEqual([1, 2]);
+	const observation = {
+		id: 2,
+		revision: "both",
+		after: "both",
+		dependencies: [[1, "first"]],
+		group: activeGroup(pending),
+		frontier: "seen",
+	};
+	const answer = {
+		generation: "initial",
+		anchor: "seen",
+		group: observation.group,
+		covered: [[1, "first"]],
+		observations: [observation],
+	};
+	const selected = [...branch, text("arrived-in-flight"), entry("answer", ANSWER_ENTRY, answer)];
+	const read = replayAudit(selected);
+	expect(read.observations.get(2)).toEqual(observation);
+	expect(read.reviews.size).toBe(0);
+	expect([...collectTargets(read, 0).concurrent]).toEqual([2]);
+	expect([...collectTargets(read, WORK_LIMIT_MS + 1).periodic]).toEqual([1, 2]);
+	expect(replayAudit(branch).observations.size).toBe(0); // Sibling path never saw the answer.
+	const malformed = [
+		{ ...answer, anchor: "foreign-anchor" },
+		{ ...answer, observations: [{ ...observation, frontier: "arrived-in-flight" }] },
+		{ ...answer, observations: [{ ...observation, frontier: null }] },
+		{ ...answer, observations: [{ ...observation, dependencies: [[1, "foreign-revision"]] }] },
+	];
+	for (const [i, invalid] of malformed.entries()) {
+		const view = replayAudit([...branch, text("arrived-in-flight"), entry(`invalid-${i}`, ANSWER_ENTRY, invalid)]);
+		expect(view.observations.size).toBe(0);
+		expect(view.reviews.size).toBe(0);
+	}
+	for (const covered of [answer.covered, [...answer.covered, [2, "both"]]]) {
+		const absentAtAnchor = replayAudit([
+			...branch,
+			entry("too-early", ANSWER_ENTRY, { ...answer, anchor: "legacy", covered, observations: [] }),
+		]);
+		expect([...absentAtAnchor.activations]).toEqual([2]);
+		expect([...collectTargets(absentAtAnchor, 0).concurrent]).toEqual([1, 2]);
+	}
+	const staleGroupObservation = replayAudit([
+		...branch,
+		entry("too-early-observation", ANSWER_ENTRY, {
+			...answer,
+			anchor: "legacy",
+			observations: [{ ...observation, id: 1, revision: "first", dependencies: [], after: "first", frontier: null }],
+		}),
+	]);
+	expect(staleGroupObservation.observations.size).toBe(0);
+
+	const auditWrite = board("audit-write", [first, { ...waiting, subject: "More precise" }]);
+	const updatedCoverage = {
+		...answer,
+		covered: [
+			[1, "first"],
+			[2, "audit-write"],
+		],
+		observations: [],
+	};
+	const settledByAudit = replayAudit([
+		...branch,
+		auditWrite,
+		entry("settled-by-audit", ANSWER_ENTRY, updatedCoverage),
+	]);
+	expect(settledByAudit.items.get(2)).toMatchObject({ activeSince: "both", revision: "audit-write" });
+	expect(settledByAudit.activations.size).toBe(0);
+
+	const shrink = [...branch, board("shrink", [{ ...first, status: "completed" }, waiting])];
+	expect([...replayAudit(shrink).activations]).toEqual([2]);
+	const shrunkByAudit = replayAudit([
+		...shrink,
+		entry("shrunk-by-audit", ANSWER_ENTRY, {
+			...answer,
+			group: [[2, "both"]],
+			covered: [[2, "both"]],
+			observations: [],
+		}),
+	]);
+	expect(shrunkByAudit.activations.size).toBe(0);
+
+	const reactivated = [
+		...branch,
+		board("pause", [first, { ...waiting, status: "pending" }]),
+		settled("paused", [1], true),
+		board("resume", [first, waiting]),
+		settled("resumed", [1, 2], true),
+	];
+	const wrongPeriod = replayAudit([
+		...reactivated,
+		entry("wrong-period", ANSWER_ENTRY, {
+			...updatedCoverage,
+			group: activeGroup(replayAudit(reactivated)),
+			covered: [
+				[1, "first"],
+				[2, "resume"],
+			],
+		}),
+	]);
+	expect([...wrongPeriod.activations]).toEqual([2]);
+	expect([...collectTargets(wrongPeriod, 0).concurrent]).toEqual([1, 2]);
+
+	const dependencyChanged = replayAudit([
+		...selected,
+		board("dependency-edited", [{ ...first, subject: "Real edit" }, waiting]),
+	]);
+	expect(dependencyChanged.observations.size).toBe(0);
+	expect([...collectTargets(dependencyChanged, 0).concurrent]).toEqual([1, 2]);
+	const reused = replayAudit([
+		...selected,
+		board("clear", [], "clear"),
+		board("reuse-ids", [first, waiting]),
+		entry("late-answer", ANSWER_ENTRY, answer),
+		entry("stale-revision", ANSWER_ENTRY, { ...answer, generation: "clear" }),
+	]);
+	expect(reused.items.get(2)?.revision).toBe("reuse-ids");
+	expect(reused.observations.size).toBe(0);
+	expect(reused.reviews.size).toBe(0);
+	expect(reused.activations.size).toBe(0);
+	expect([...collectTargets(reused, WORK_LIMIT_MS + 1).periodic]).toEqual([1, 2]);
+});
+
+it("uses an isolated activity transport; a child reports and disconnects without touching Continue's declaration", async () => {
+	const env = { PI_EXTENSION_UTILS_PROCESS_DOMAIN: "some other extension" };
+	const main = createActivityDomain(env);
+	let child: ReturnType<typeof createActivityDomain> | undefined;
+	try {
+		await main.open();
+		child = createActivityDomain({ ...env });
+		await child.open();
+		expect(child.isClient).toBe(true);
+		child.observe({}, true);
+		await expect.poll(() => main.busy).toBe(true);
+		await child.close();
+		child = undefined;
+		await expect.poll(() => main.busy).toBe(false);
+		expect(env.PI_EXTENSION_UTILS_PROCESS_DOMAIN).toBe("some other extension");
+	} finally {
+		await child?.close();
+		await main.close();
+	}
+});

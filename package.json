@@ -12,6 +12,9 @@
 	"type": "module",
 	"license": "MIT",
 	"author": "Xiangzhe",
+	"scripts": {
+		"test": "vitest run"
+	},
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/xz-dev/pi-audit-todo.git"
@@ -54,7 +57,7 @@
 		"view/format.ts"
 	],
 	"pi": {
-		"image": "https://raw.githubusercontent.com/juicesharp/rpiv-mono/main/packages/rpiv-todo/docs/cover.png",
+		"image": "https://raw.githubusercontent.com/xz-dev/pi-audit-todo/master/docs/cover.png",
 		"extensions": [
 			"./index.ts"
 		]
@@ -81,6 +84,16 @@
 		"@juicesharp/rpiv-config": "^2.16.0",
 		"pi-extension-utils": "github:xz-dev/pi-extension-utils#487105a6e90d08fdf06523470362f8dbf2669761",
 		"private-inquiry-subagents-runtime": "github:nicobailon/pi-subagents#312082429bda07714fe0fe7729fe8d4935de4c5a"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-ai": "1.5.2",
+		"@earendil-works/pi-coding-agent": "1.5.2",
+		"@earendil-works/pi-tui": "1.5.2",
+		"@juicesharp/rpiv-i18n": "^2.16.0",
+		"@juicesharp/rpiv-workflow": "^2.16.0",
+		"@types/node": "22.20.1",
+		"typescript": "6.0.3",
+		"vitest": "4.1.10"
 	},
 	"engines": {
 		"node": ">=22.19.0"
