@@ -1,10 +1,14 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isTaskDetails } from "../state/replay.ts";
 import { STATE_ENTRY_TYPE, type Task, TOOL_NAME } from "../tool/types.ts";
+import { evidence } from "./decision.ts";
 
 export const CLOCK_ENTRY = "pi-audit-todo:clock";
 export const SETTLED_ENTRY = "pi-audit-todo:settled";
 export const REVIEW_ENTRY = "pi-audit-todo:review";
+export const ANSWER_ENTRY = "pi-audit-todo:answer";
+export const DELAY_ENTRY = "pi-audit-todo:delay";
+export const CHECK_INTERVAL = 10;
 export const LOOP_LIMIT = 30;
 export const WORK_LIMIT_MS = 30 * 60 * 1000;
 export const ACTIVE_THRESHOLD = 2;
@@ -25,12 +29,27 @@ export interface Reviewed extends Baseline {
 	revision: string;
 	evidenceCutoff?: string;
 }
+export type ActiveGroup = [id: number, activeSince: string][];
+export interface Observation {
+	id: number;
+	revision: string;
+	dependencies: [id: number, revision: string | null][];
+	group: ActiveGroup;
+	after: string | null;
+	frontier: string | null;
+}
 export interface History extends Baseline {
 	items: Map<number, ItemRevision>;
 	reviews: Map<number, Reviewed>;
 	settled?: { generation: string; ids: readonly number[] };
+	activations: Set<number>;
+	covered: Map<number, string>;
+	observations: Map<number, Observation>;
+	delay?: Baseline;
 	generation: string;
 	user?: string;
+	hasOpenLoop: boolean;
+	closedAnchor?: string;
 }
 
 export function ordinaryLoop(entry: SessionEntry): boolean {
@@ -44,25 +63,160 @@ export function ordinaryLoop(entry: SessionEntry): boolean {
 }
 
 const count = (x: unknown): x is number => typeof x === "number" && Number.isSafeInteger(x) && x >= 0;
+const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+export function activeGroup(history: History): ActiveGroup {
+	return [...history.items.values()]
+		.flatMap(({ task, activeSince }) => (activeSince ? [[task.id, activeSince] as [number, string]] : []))
+		.sort(([a], [b]) => a - b);
+}
+
+export function dependencyRevisions(history: History, item: ItemRevision): Observation["dependencies"] {
+	return [...(item.task.blockedBy ?? [])]
+		.sort((a, b) => a - b)
+		.map((id) => [id, history.items.get(id)?.revision ?? null]);
+}
+
+function sameWindow(history: History, observation: Observation, order: ReadonlyMap<string, number>): boolean {
+	const item = history.items.get(observation.id);
+	return (
+		!!item &&
+		item.revision === observation.revision &&
+		same(observation.dependencies, dependencyRevisions(history, item)) &&
+		observation.after === (item.activeSince ? (activeEvidenceAfter(item, order) ?? null) : item.created)
+	);
+}
 
 /** Canonical snapshots beat delayed tool results. Entry IDs distinguish identical tasks recreated after clear. */
 export function replayAudit(entries: readonly SessionEntry[]): History {
-	const out: History = { loops: 0, workMs: 0, items: new Map(), reviews: new Map(), generation: "initial" };
+	const out: History = {
+		loops: 0,
+		workMs: 0,
+		items: new Map(),
+		reviews: new Map(),
+		generation: "initial",
+		activations: new Set(),
+		covered: new Map(),
+		observations: new Map(),
+		hasOpenLoop: false,
+	};
+	const pendingCalls = new Map<string, Set<string>>();
+	const original = entries.some((entry) => entry.type === "custom" && entry.customType === ANSWER_ENTRY)
+		? evidence(entries)
+		: undefined;
+	const order = new Map<string, number>();
+	const originalThrough = new Map<string, string | null>();
+	let frontier: string | null = null;
 	let usingNative = false;
 	for (const entry of entries) {
-		if (ordinaryLoop(entry)) out.loops++;
-		if (
-			entry.type === "message" &&
-			entry.message.role === "user" &&
-			!("source" in entry.message && entry.message.source === "extension")
-		)
-			out.user = entry.id;
+		if (original) {
+			order.set(entry.id, order.size);
+			if (original.has(entry.id)) frontier = entry.id;
+			originalThrough.set(entry.id, frontier);
+		}
+		if (entry.type === "message") {
+			const msg = entry.message;
+			if (msg.role === "assistant" && ordinaryLoop(entry)) {
+				const calls = new Set(msg.content.flatMap((part) => (part.type === "toolCall" ? [part.id] : [])));
+				if (calls.size) {
+					for (const id of calls) pendingCalls.set(id, calls);
+				} else {
+					out.loops++;
+				}
+			} else if (msg.role === "toolResult") {
+				const calls = pendingCalls.get(msg.toolCallId);
+				if (calls) {
+					// Count this turn at its own closure, even if another turn still prevents a safe fork.
+					pendingCalls.delete(msg.toolCallId);
+					calls.delete(msg.toolCallId);
+					if (!calls.size) out.loops++;
+				}
+			}
+			if (msg.role === "user" && !("source" in msg && msg.source === "extension")) out.user = entry.id;
+		}
+		// Tool blocks may be emitted with stop as well as toolUse. Metadata does not close them.
+		if (!pendingCalls.size) out.closedAnchor = entry.id;
 		if (entry.type === "custom") {
 			if (entry.customType === CLOCK_ENTRY && count(entry.data)) out.workMs = Math.max(out.workMs, entry.data);
 			if (entry.customType === SETTLED_ENTRY && entry.data && typeof entry.data === "object") {
-				const { generation, ids } = entry.data as { generation?: unknown; ids?: unknown };
-				if (typeof generation === "string" && Array.isArray(ids) && ids.every(count))
+				const { generation, ids, track } = entry.data as { generation?: unknown; ids?: unknown; track?: unknown };
+				if (
+					generation === out.generation &&
+					Array.isArray(ids) &&
+					ids.every(count) &&
+					same(
+						[...ids].sort((a, b) => a - b),
+						activeGroup(out).map(([id]) => id),
+					)
+				) {
+					const prior = out.settled?.generation === generation ? out.settled.ids : [];
+					if (track === true) {
+						for (const id of newActivations(prior, ids)) out.activations.add(id);
+					}
 					out.settled = { generation, ids };
+				}
+			}
+			const data = entry.data && typeof entry.data === "object" ? (entry.data as Record<string, unknown>) : {};
+			if (
+				entry.customType === DELAY_ENTRY &&
+				data.generation === out.generation &&
+				count(data.loops) &&
+				count(data.workMs) &&
+				data.loops <= out.loops &&
+				data.workMs <= out.workMs
+			) {
+				out.delay = { loops: data.loops, workMs: data.workMs };
+			}
+			if (entry.customType === ANSWER_ENTRY && data.generation === out.generation) {
+				const { anchor, observations, group, covered } = data;
+				if (typeof anchor !== "string") continue;
+				const admission = order.get(anchor);
+				if (admission === undefined || admission >= order.get(entry.id)!) continue;
+				const active = activeGroup(out);
+				// The final group may shrink and revisions may change, but its periods must already exist at admission.
+				const groupAtAdmission = active.every(([, since]) => (order.get(since) ?? Infinity) <= admission);
+				if (Array.isArray(covered) && same(group, active) && groupAtAdmission && out.activations.size > 0) {
+					const next = new Map<number, string>();
+					for (const row of covered) {
+						if (!Array.isArray(row) || row.length !== 2 || typeof row[1] !== "string") break;
+						const item = out.items.get(row[0]);
+						if (!item?.activeSince || item.revision !== row[1]) break;
+						next.set(row[0], row[1]);
+					}
+					if (next.size === covered.length) {
+						for (const [id, revision] of next) out.covered.set(id, revision);
+						if (active.every(([id]) => out.covered.get(id) === out.items.get(id)?.revision)) {
+							out.activations.clear();
+							out.covered.clear();
+						}
+					}
+				}
+				if (Array.isArray(observations)) {
+					for (const row of observations) {
+						if (
+							!row ||
+							!count(row.id) ||
+							!Array.isArray(row.group) ||
+							(row.group.length > 0 &&
+								(!groupAtAdmission || !same(row.group, active) || !active.some(([id]) => id === row.id))) ||
+							!sameWindow(out, row, order)
+						)
+							continue;
+						const latest = originalThrough.get(anchor);
+						const after = order.get(row.after) ?? Number.POSITIVE_INFINITY;
+						const seen = latest && order.get(latest)! > after ? latest : null;
+						if ((order.get(row.revision) ?? Number.POSITIVE_INFINITY) > admission || row.frontier !== seen)
+							continue;
+						out.observations.set(row.id, {
+							id: row.id,
+							revision: row.revision,
+							dependencies: row.dependencies,
+							group: row.group,
+							after: row.after,
+							frontier: row.frontier,
+						});
+					}
+				}
 			}
 			if (entry.customType === REVIEW_ENTRY && Array.isArray(entry.data)) {
 				for (const review of entry.data) {
@@ -106,8 +260,14 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 			out.generation = entry.id;
 			out.items.clear();
 			out.reviews.clear();
+			out.activations.clear();
+			out.covered.clear();
+			out.observations.clear();
+			out.delay = undefined;
+			out.settled = undefined;
 			continue;
 		}
+		const group = activeGroup(out);
 		const previous = out.items;
 		out.items = new Map();
 		for (const task of details.tasks) {
@@ -129,8 +289,15 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 						},
 			);
 		}
+		if (!same(group, activeGroup(out))) out.covered.clear();
+		for (const id of out.activations) {
+			const activeSince = out.items.get(id)?.activeSince;
+			if (!activeSince || previous.get(id)?.activeSince !== activeSince) out.activations.delete(id);
+		}
 		for (const id of out.reviews.keys()) if (!out.items.has(id)) out.reviews.delete(id);
 	}
+	for (const [id, row] of out.observations) if (!sameWindow(out, row, order)) out.observations.delete(id);
+	out.hasOpenLoop = pendingCalls.size > 0;
 	return out;
 }
 
@@ -148,6 +315,20 @@ export function activeIds(history: History): number[] {
 
 export function newActivations(prior: readonly number[], current: readonly number[]): number[] {
 	return current.length >= ACTIVE_THRESHOLD ? current.filter((id) => !prior.includes(id)) : [];
+}
+
+export function nextCheckpoint(loops: number): number {
+	return CHECK_INTERVAL * (Math.floor(loops / CHECK_INTERVAL) + 1);
+}
+
+export function collectTargets(history: History, workMs: number) {
+	const periodic = new Set(dueItems(history, workMs).map(({ task }) => task.id));
+	const active = activeGroup(history);
+	const group = history.activations.size && active.length >= ACTIVE_THRESHOLD ? active : [];
+	const concurrent = new Set(
+		group.flatMap(([id]) => (history.covered.get(id) === history.items.get(id)?.revision ? [] : [id])),
+	);
+	return { periodic, concurrent, group };
 }
 
 export function reviewBaseline(history: History, item: ItemRevision): Baseline | undefined {

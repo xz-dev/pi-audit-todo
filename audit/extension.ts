@@ -13,14 +13,22 @@ import { commitTodo } from "../todo.ts";
 import { sanitizeTerminalText } from "../tool/sanitize.ts";
 import type { Task } from "../tool/types.ts";
 import { createActivityDomain, WorkClock } from "./activity.ts";
-import { type Choice, evidence, makePrompt, parseChoices } from "./decision.ts";
+import { type Choice, evidence, makePrompt, validateChoices } from "./decision.ts";
 import {
+	ACTIVE_THRESHOLD,
+	ANSWER_ENTRY,
 	activeEvidenceAfter,
+	activeGroup,
 	activeIds,
+	type Baseline,
+	CHECK_INTERVAL,
 	CLOCK_ENTRY,
-	dueItems,
+	collectTargets,
+	DELAY_ENTRY,
+	dependencyRevisions,
 	type History,
-	newActivations,
+	nextCheckpoint,
+	type Observation,
 	ordinaryLoop,
 	REVIEW_ENTRY,
 	type Reviewed,
@@ -32,8 +40,6 @@ import {
 
 const RECEIPT = "pi-audit-todo";
 const RETRY_WORK_MS = 60_000;
-const MAX_RUNNING = 2;
-const MAINTENANCE_BATCH = 16;
 const WHOLE_ATTEMPT_LIMIT = 3;
 const domain = createActivityDomain();
 const participants = new Set<object>();
@@ -47,9 +53,14 @@ export interface AuditOptions {
 	activity?: ReturnType<typeof createActivityDomain>;
 }
 
-interface Job {
+interface ClaimedInquiry {
 	ids: number[];
-	parallel?: number;
+	periodic: number[];
+	concurrent: number[];
+	group: ReturnType<typeof activeGroup>;
+	questions: Map<number, Observation>;
+	refs: ReturnType<typeof evidence>;
+	sourceOrder: Map<string, number>;
 	key: string;
 	history: History;
 	anchor: string;
@@ -62,8 +73,34 @@ function sameIds(a: readonly number[], b: readonly number[]): boolean {
 	return a.length === b.length && a.every((id) => b.includes(id));
 }
 
-function isAfter(order: ReadonlyMap<string, number>, ref: string, boundary?: string): boolean {
-	const index = boundary === undefined ? undefined : order.get(boundary);
+function choiceDependencies(choice: Choice, history: History): number[] {
+	return [
+		...(history.items.get(choice.id)?.task.blockedBy ?? []),
+		...(choice.kind === "update"
+			? [...(choice.patch.addBlockedBy ?? []), ...(choice.patch.removeBlockedBy ?? [])]
+			: []),
+	];
+}
+
+function dependenciesFirst(choices: readonly Choice[], history: History): Choice[] {
+	const byId = new Map(choices.map((choice) => [choice.id, choice]));
+	const seen = new Set<number>();
+	const ordered: Choice[] = [];
+	function visit(choice: Choice) {
+		if (seen.has(choice.id)) return;
+		seen.add(choice.id);
+		for (const id of choiceDependencies(choice, history)) {
+			const dep = byId.get(id);
+			if (dep?.kind === "update" || dep?.kind === "delete") visit(dep);
+		}
+		ordered.push(choice);
+	}
+	for (const choice of choices) visit(choice);
+	return ordered;
+}
+
+function isAfter(order: ReadonlyMap<string, number>, ref: string, boundary?: string | null): boolean {
+	const index = boundary == null ? undefined : order.get(boundary);
 	return index !== undefined && (order.get(ref) ?? -1) > index;
 }
 
@@ -114,9 +151,13 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	let deadline: ReturnType<typeof setTimeout> | undefined;
 	let stopActivity: (() => void) | undefined;
 	let runtime: Promise<PrivateRuntime> | undefined;
-	const queue = new Map<string, Job>();
-	const running = new Map<string, Job>();
-	const retry = new Map<string, { loops: number; workMs: number }>();
+	let running: ClaimedInquiry | undefined;
+	// Only checks open admission. While it is open, replay supplies the accumulating live target set.
+	let pending = false;
+	let generation: string;
+	let nextLoop: number;
+	let deadlineAt: number | undefined;
+	let localDelay: Baseline | undefined;
 	const retired = () => root !== token || !ctx;
 	const history = () => replayAudit(ctx?.sessionManager.getBranch() ?? []);
 	const checkpoint = () => {
@@ -129,15 +170,6 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		} catch {
 			// A bookkeeping failure must never prevent ordinary board operations.
 		}
-	};
-	const overdueKey = (id: number, revision: string) => `${id}:${revision}`;
-	const reserved = (id: number, revision: string) =>
-		[...queue.values(), ...running.values()].some(
-			(job) => job.ids.includes(id) && job.history.items.get(id)?.revision === revision,
-		);
-	const backoff = (id: number, revision: string, h: History) => {
-		const failure = retry.get(overdueKey(id, revision));
-		return !!failure && h.loops - failure.loops < 10 && clock.at() - failure.workMs < RETRY_WORK_MS;
 	};
 	const disabled = () => options.enabled === false || process.env.PI_AUDIT_TODO_DISABLE === "1";
 	const warn = (message: string) => {
@@ -163,18 +195,22 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		return acquiring;
 	}
 
-	function retire() {
+	function disarm() {
 		clearTimeout(deadline);
 		deadline = undefined;
-		for (const job of running.values()) job.abort.abort();
-		for (const job of queue.values()) job.abort.abort();
-		queue.clear();
-		retry.clear();
+		deadlineAt = undefined;
 	}
 
-	function current(job: Job, now = history()): boolean {
+	function revoke() {
+		disarm();
+		pending = false;
+		running?.abort.abort();
+	}
+
+	function current(job: ClaimedInquiry, now = history()): boolean {
 		return (
 			!retired() &&
+			!disabled() &&
 			!job.abort.signal.aborted &&
 			sid(ctx!) === sid(job.ctx) &&
 			ctx!.sessionManager.getBranch().some((entry) => entry.id === job.anchor) &&
@@ -183,59 +219,51 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		);
 	}
 
-	function enqueue(h: History, ids: number[], parallel?: number) {
-		if (!ctx?.model || ids.length === 0) return;
+	function defer(h: History) {
+		localDelay = { loops: h.loops, workMs: clock.at() };
+		pending = true;
+		checkpoint();
 		try {
-			const anchor = captureAnchor(ctx.sessionManager);
-			const key = `${parallel ?? "maintenance"}:${h.loops}:${ids.map((id) => overdueKey(id, h.items.get(id)!.revision)).join(",")}`;
-			if (queue.has(key) || running.has(key)) return;
-			queue.set(key, {
-				key,
-				ids,
-				parallel,
-				history: h,
-				ctx,
-				anchor,
-				abort: new AbortController(),
-				model: `${ctx.model.provider}/${ctx.model.id}:${pi.getThinkingLevel()}`,
-			});
+			pi.appendEntry(DELAY_ENTRY, { generation: h.generation, ...localDelay });
 		} catch {
-			// The timer can fire before the first persisted, closed assistant/tool prefix.
-			// Work becomes eligible again at the next official settled loop.
+			// Keep the delay in memory if it could not be checkpointed.
 		}
 	}
 
-	function settle(job: Job, decisions: Choice[], sourceOrder: ReadonlyMap<string, number>) {
+	function settle(job: ClaimedInquiry, decisions: Choice[], answered: Map<number, Observation>) {
+		const { sourceOrder } = job;
 		const snapshot = history();
 		if (!current(job, snapshot)) return;
-		const coversCohort = job.parallel === undefined || sameIds(job.ids, activeIds(snapshot));
 		const cohortCurrent =
-			coversCohort &&
-			(job.parallel === undefined ||
-				job.ids.every((id) => snapshot.items.get(id)?.revision === job.history.items.get(id)?.revision));
+			JSON.stringify(job.group) === JSON.stringify(activeGroup(snapshot)) &&
+			job.group.every(([id]) => snapshot.items.get(id)?.revision === job.history.items.get(id)?.revision);
 		const originalBoard = getState(sid(job.ctx));
 		const lines: string[] = [];
 		const accepted = new Set<number>();
 		const activeKeeps = new Set<number>();
 		const applied = new Set<number>();
-		for (const choice of decisions) {
+		const handled = new Set<number>();
+		const observations: Observation[] = [];
+		for (const choice of dependenciesFirst(decisions, job.history)) {
 			const before = snapshot.items.get(choice.id);
 			const original = job.history.items.get(choice.id);
-			const deps = new Set([
-				...(original?.task.blockedBy ?? []),
-				...(choice.kind === "update"
-					? [...(choice.patch.addBlockedBy ?? []), ...(choice.patch.removeBlockedBy ?? [])]
-					: []),
-			]);
-			const staleDep = [...deps].some(
+			const staleDep = choiceDependencies(choice, job.history).some(
 				(id) => applied.has(id) || snapshot.items.get(id)?.revision !== job.history.items.get(id)?.revision,
 			);
-			if (!cohortCurrent || !before || before.revision !== original?.revision || staleDep) {
+			if (
+				(job.concurrent.includes(choice.id) && !cohortCurrent) ||
+				!before ||
+				before.revision !== original?.revision ||
+				staleDep
+			) {
 				lines.push(`#${choice.id} skipped: newer board information.`);
 				continue;
 			}
 			const reason = sanitizeTerminalText(choice.reason).replace(/\s+/g, " ");
 			if (choice.kind === "unverified") {
+				const question = job.questions.get(choice.id)!;
+				answered.set(choice.id, question);
+				observations.push(question);
 				lines.push(`#${choice.id} unverified: ${reason}`);
 				continue;
 			}
@@ -250,6 +278,8 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					activeKeeps.add(choice.id);
 				}
 				accepted.add(choice.id);
+				handled.add(choice.id);
+				answered.set(choice.id, job.questions.get(choice.id)!);
 				lines.push(`#${choice.id} kept: ${reason}`);
 				continue;
 			}
@@ -268,6 +298,10 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					},
 					checkpoint,
 				);
+				if (passed) {
+					handled.add(choice.id);
+					answered.set(choice.id, job.questions.get(choice.id)!);
+				}
 				if (!passed || passed.op.kind === "error" || (passed.op.kind === "update" && !passed.op.changed)) {
 					lines.push(`#${choice.id} not changed: board rejected the proposed operation or it had no effect.`);
 					continue;
@@ -293,28 +327,45 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			const evidenceCutoff = activeKeeps.has(id) ? job.anchor : (item.activeCutoff ?? item.activeSince);
 			return [{ id, revision: item.revision, loops: final.loops, workMs: clock.at(), evidenceCutoff }];
 		});
-		for (const id of job.ids) {
-			const version = final.items.get(id)?.revision;
-			if (version && !accepted.has(id))
-				retry.set(overdueKey(id, version), { loops: final.loops, workMs: clock.at() });
-		}
+		const remainingGroup = activeGroup(final);
+		const admittedGroup = new Map(job.group);
+		const covered =
+			cohortCurrent && remainingGroup.every(([id, since]) => admittedGroup.get(id) === since)
+				? remainingGroup.flatMap(([id]) => {
+						const revision = final.items.get(id)!.revision;
+						return (job.concurrent.includes(id) && handled.has(id)) || job.history.covered.get(id) === revision
+							? [[id, revision]]
+							: [];
+					})
+				: [];
 		try {
 			if (reviews.length) {
 				checkpoint();
 				pi.appendEntry(REVIEW_ENTRY, reviews);
 			}
+			if (covered.length || observations.length)
+				pi.appendEntry(ANSWER_ENTRY, {
+					generation: final.generation,
+					anchor: job.anchor,
+					group: remainingGroup,
+					covered,
+					observations,
+				});
 		} catch {
 			lines.push("Review checkpoint unverified; the board changes listed above were applied independently.");
 		}
+		const scope = job.concurrent.length
+			? job.periodic.length
+				? "maintenance and parallel work"
+				: "parallel work"
+			: "maintenance";
 		if (lines.length)
 			pi.sendMessage(
 				{
 					customType: RECEIPT,
 					display: true,
 					content: [
-						job.parallel === undefined
-							? "TODO audit · maintenance"
-							: `TODO audit · parallel work (#${job.parallel})`,
+						`TODO audit · ${scope}`,
 						...lines,
 						"Board bookkeeping only; this does not authorize or request additional work.",
 					].join("\n"),
@@ -324,12 +375,8 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			);
 	}
 
-	async function reflect(job: Job) {
-		if (!current(job)) return;
-		const prefix = job.ctx.sessionManager.getBranch();
-		const segment = prefix.slice(0, prefix.findIndex((entry) => entry.id === job.anchor) + 1);
-		const refs = evidence(segment);
-		const sourceOrder = new Map(segment.map((entry, index) => [entry.id, index]));
+	async function inquire(job: ClaimedInquiry) {
+		const { refs, sourceOrder } = job;
 		const board = [...job.history.items.values()].map((item) => item.task);
 		const activeCutoffs = new Map(
 			job.ids.flatMap((id) => {
@@ -338,7 +385,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			}),
 		);
 		const freshActiveSource = (id: number, ref: string) => isAfter(sourceOrder, ref, activeCutoffs.get(id));
-		const result = await (options.run ?? runPrivateInquiry<Choice[]>)({
+		return (options.run ?? runPrivateInquiry<Choice[]>)({
 			runtime: acquireRuntime,
 			wholeAttemptLimit: WHOLE_ATTEMPT_LIMIT,
 			fork: {
@@ -352,29 +399,27 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			},
 			signal: job.abort.signal,
 			isCurrent: () => current(job),
-			validate: (value) => {
-				const choices = parseChoices(
+			validate: (value) =>
+				validateChoices(
 					value,
 					job.ids,
 					board,
 					refs,
 					(id, ref) => isAfter(sourceOrder, ref, job.history.items.get(id)?.created),
 					freshActiveSource,
-				);
-				return choices
-					? { valid: true, value: choices }
-					: {
-							valid: false,
-							error: "Use only requested IDs, concrete reasons, original evidence IDs, and allowed operations.",
-						};
-			},
+				),
 			prompt: () =>
 				makePrompt(
 					board,
 					job.ids,
-					job.parallel === undefined
-						? "These TODO items need periodic maintenance."
-						: `Activity #${job.parallel} became active with ${job.ids.length} concurrent entries. Account for the entire active set.`,
+					[
+						job.periodic.length ? `Periodic maintenance IDs: ${job.periodic.join(", ")}.` : "",
+						job.concurrent.length
+							? `Parallel work IDs to review: ${job.concurrent.join(", ")}. Current active group: ${job.group.map(([id]) => id).join(", ")}.`
+							: "",
+					]
+						.filter(Boolean)
+						.join(" "),
 					refs,
 					activeCutoffs,
 					freshActiveSource,
@@ -388,90 +433,179 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				);
 			},
 		});
-		if (!current(job) || result.kind === "cancelled") return;
-		if (result.kind === "decision") {
-			settle(job, result.decision, sourceOrder);
+	}
+
+	async function reflect(job: ClaimedInquiry) {
+		let handedOff = false;
+		const answered = new Map<number, Observation>();
+		try {
+			if (!current(job)) return;
+			const result = await inquire(job);
+			if (!current(job) || result.kind === "cancelled") return;
+			if (result.kind === "decision") {
+				handedOff = true;
+				settle(job, result.decision, answered);
+			} else {
+				defer(history());
+				warn(failureNotice(result.error, result.session));
+			}
+		} catch {
+			if (!current(job)) return;
+			if (!handedOff) defer(history());
+			warn("TODO audit could not finish processing; check the persisted board before retrying.");
+		} finally {
+			running = undefined;
+			opportunity(false, answered);
+		}
+	}
+
+	function claim(h: History, workMs: number, answered?: ReadonlyMap<number, Observation>) {
+		if (!ctx?.model) return;
+		const { periodic, concurrent, group } = collectTargets(h, workMs);
+		const ids = [...new Set([...periodic, ...concurrent])].sort((a, b) => a - b);
+		if (!ids.length) {
+			// A pending check can find newly eligible work once the in-flight loop actually completes.
+			pending = h.hasOpenLoop;
 			return;
 		}
-		const h = history();
-		for (const id of job.ids) {
-			const version = h.items.get(id)?.revision;
-			if (version) retry.set(overdueKey(id, version), { loops: h.loops, workMs: clock.at() });
+		if (!h.closedAnchor) return;
+		let anchor: string;
+		try {
+			anchor = captureAnchor(ctx.sessionManager, h.closedAnchor);
+		} catch {
+			return;
 		}
-		warn(failureNotice(result.error, result.session));
+		const branch = ctx.sessionManager.getBranch();
+		const anchorIndex = branch.findIndex((entry) => entry.id === anchor);
+		if (anchorIndex === -1) return;
+		const prefix = anchorIndex === branch.length - 1 ? branch : branch.slice(0, anchorIndex + 1);
+		if (prefix !== branch) {
+			const anchored = replayAudit(prefix);
+			// Eligibility uses live work time and completed loops, but the child must see the whole board
+			// (including possible new dependencies), the same authority and the same original evidence.
+			if (
+				anchored.generation !== h.generation ||
+				anchored.user !== h.user ||
+				anchored.items.size !== h.items.size ||
+				[...h.items].some(([id, item]) => {
+					const frozen = anchored.items.get(id);
+					return frozen?.revision !== item.revision || frozen.activeCutoff !== item.activeCutoff;
+				}) ||
+				evidence(branch.slice(anchorIndex + 1)).size > 0
+			)
+				return;
+		}
+		const refs = evidence(prefix);
+		const sourceOrder = new Map(prefix.map((entry, index) => [entry.id, index]));
+		const frontier = [...refs.keys()].at(-1);
+		const active = activeGroup(h);
+		const questions = new Map<number, Observation>();
+		for (const id of ids) {
+			const item = h.items.get(id)!;
+			const after = item.activeSince ? (activeEvidenceAfter(item, sourceOrder) ?? null) : item.created;
+			const question: Observation = {
+				id,
+				revision: item.revision,
+				dependencies: dependencyRevisions(h, item),
+				group: item.activeSince && active.length >= ACTIVE_THRESHOLD ? active : [],
+				after,
+				frontier: frontier && isAfter(sourceOrder, frontier, after) ? frontier : null,
+			};
+			const key = JSON.stringify(question);
+			if (key !== JSON.stringify(h.observations.get(id)) && key !== JSON.stringify(answered?.get(id)))
+				questions.set(id, question);
+		}
+		pending = false;
+		if (!questions.size) return;
+		const selected = [...questions.keys()];
+		const job: ClaimedInquiry = {
+			ids: selected,
+			periodic: selected.filter((id) => periodic.has(id)),
+			concurrent: selected.filter((id) => concurrent.has(id)),
+			group,
+			questions,
+			refs,
+			sourceOrder,
+			key: `${h.generation}:${h.loops}:${selected.map((id) => `${id}:${h.items.get(id)!.revision}`).join(",")}`,
+			history: h,
+			anchor,
+			ctx,
+			abort: new AbortController(),
+			model: `${ctx.model.provider}/${ctx.model.id}:${pi.getThinkingLevel()}`,
+		};
+		running = job;
+		void reflect(job);
 	}
 
-	function pump() {
-		for (const [key, job] of queue) {
-			if (running.size >= MAX_RUNNING || retired()) return;
-			queue.delete(key);
-			running.set(key, job);
-			void reflect(job)
-				.catch(() => {
-					if (current(job))
-						warn("TODO audit could not finish processing; check the persisted board before retrying.");
-				})
-				.finally(() => {
-					running.delete(key);
-					pump();
-					arm();
-				});
-		}
-	}
-
-	function arm() {
-		clearTimeout(deadline);
-		deadline = undefined;
-		if (retired() || !clock.busy || !ctx?.model) return;
-		const h = history();
-		const workMs = clock.at();
+	function arm(h: History, workMs: number) {
+		disarm();
+		if (!clock.busy) return;
 		let next = Number.POSITIVE_INFINITY;
+		const delay = localDelay ?? h.delay;
+		if (pending && delay && h.loops - delay.loops < CHECK_INTERVAL && delay.workMs + RETRY_WORK_MS > workMs)
+			next = delay.workMs + RETRY_WORK_MS;
 		for (const item of h.items.values()) {
 			const base = reviewBaseline(h, item);
-			const id = item.task.id;
-			if (!base || reserved(id, item.revision)) continue;
-			const failure = retry.get(overdueKey(id, item.revision));
-			const when = Math.max(base.workMs + WORK_LIMIT_MS + 1, failure ? failure.workMs + RETRY_WORK_MS : 0);
-			// If the anchor is not replayable yet, wait for a settled main loop
-			// rather than running a timer hot against an open tool batch.
+			if (!base) continue;
+			const when = base.workMs + WORK_LIMIT_MS + 1;
+			// A crossed deadline is not re-armed, even when the prefix is open or the window was answered.
 			if (when > workMs) next = Math.min(next, when);
 		}
 		if (!Number.isFinite(next)) return;
+		deadlineAt = next;
 		deadline = setTimeout(
 			() => {
 				if (retired()) return;
 				checkpoint();
-				checkDue();
+				opportunity();
 			},
 			Math.max(1, next - workMs),
 		);
 		deadline.unref?.();
 	}
 
-	function checkDue() {
+	function opportunity(check = false, answered?: ReadonlyMap<number, Observation>) {
 		if (retired()) return;
+		if (disabled()) {
+			revoke();
+			return;
+		}
 		const h = history();
-		const allowed = dueItems(h, clock.at()).filter(
-			(item) => !reserved(item.task.id, item.revision) && !backoff(item.task.id, item.revision, h),
-		);
-		for (let index = 0; index < allowed.length; index += MAINTENANCE_BATCH)
-			enqueue(
-				h,
-				allowed.slice(index, index + MAINTENANCE_BATCH).map((item) => item.task.id),
-			);
-		pump();
-		arm();
+		if (h.generation !== generation) {
+			generation = h.generation;
+			pending = false;
+			localDelay = undefined;
+			disarm();
+		}
+		if (running && !running.abort.signal.aborted && !current(running, h)) {
+			// A replaced prefix can be rechecked on the same authorized branch, but not after clear or new input.
+			if (running.history.generation === h.generation && running.history.user === h.user) pending = true;
+			running.abort.abort();
+		}
+		const workMs = clock.at();
+		if (check || (deadlineAt !== undefined && workMs >= deadlineAt)) pending = true;
+		const delay = localDelay ?? h.delay;
+		if (
+			pending &&
+			!running &&
+			(!delay || h.loops - delay.loops >= CHECK_INTERVAL || workMs - delay.workMs >= RETRY_WORK_MS)
+		)
+			claim(h, workMs, answered);
+		arm(h, workMs);
 	}
 
 	function reset(branch: ExtensionContext) {
+		revoke();
 		ctx = branch;
-		retire();
+		localDelay = undefined;
 		const h = history();
+		generation = h.generation;
+		nextLoop = nextCheckpoint(h.loops);
 		clock = new WorkClock(h.workMs, options.now);
 		lastPersisted = h.workMs;
 		clock.setBusy(activity.busy);
 		if (!h.settled && h.items.size) pi.appendEntry(SETTLED_ENTRY, { generation: h.generation, ids: activeIds(h) });
-		arm();
+		opportunity(true);
 	}
 
 	function observe(from: ExtensionContext) {
@@ -492,7 +626,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			stopActivity = activity.subscribe((busy) => {
 				clock.setBusy(busy);
 				if (!busy) checkpoint();
-				checkDue();
+				opportunity();
 			});
 		}
 		void activity
@@ -505,38 +639,56 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			);
 		observe(from);
 	});
+	const owns = (from: ExtensionContext) => !retired() && sid(from) === sid(ctx!);
 	pi.on("agent_start", (_event, from) => observe(from));
-	pi.on("turn_start", (_event, from) => observe(from));
-	pi.on("agent_settled", (event, from) => {
-		if (event.aborted && !retired() && sid(from) === sid(ctx!)) retire();
+	pi.on("turn_start", (_event, from) => {
 		observe(from);
+		if (owns(from)) opportunity();
+	});
+	pi.on("agent_settled", (event, from) => {
+		if (owns(from) && event.aborted) revoke();
+		observe(from);
+		if (owns(from) && !event.aborted) opportunity();
+	});
+	pi.on("model_select", (_event, from) => {
+		if (!owns(from)) return;
+		ctx = from;
+		opportunity();
+	});
+	pi.on("input", (event, from) => {
+		// A queued human steer may arrive before its user message is persisted.
+		if (owns(from) && event.source !== "extension") revoke();
 	});
 	pi.on("message_start", (event, from) => {
 		if (
-			retired() ||
-			sid(from) !== sid(ctx!) ||
+			!owns(from) ||
 			event.message.role !== "user" ||
 			("source" in event.message && event.message.source === "extension")
 		)
 			return;
-		retire();
+		revoke();
 	});
 	pi.on("turn_end", (event, from) => {
-		observe(from);
-		if (retired() || sid(from) !== sid(ctx!)) return;
+		if (!owns(from) || disabled()) {
+			observe(from);
+			return;
+		}
 		const entry = from.sessionManager.getEntry(event.messageEntryId);
-		if (!entry || !ordinaryLoop(entry) || event.outcome === "aborted") return;
+		if (!entry || !ordinaryLoop(entry) || event.outcome === "aborted") {
+			observe(from);
+			return;
+		}
 		ctx = from;
 		checkpoint();
 		const h = history();
 		const active = activeIds(h);
-		const prior = h.settled?.generation === h.generation ? h.settled.ids : [];
-		if (!sameIds(prior, active) || h.settled?.generation !== h.generation) {
-			pi.appendEntry(SETTLED_ENTRY, { generation: h.generation, ids: active });
-			const settled = history();
-			for (const id of newActivations(prior, active)) enqueue(settled, active, id);
+		if (h.settled?.generation !== h.generation || !sameIds(h.settled.ids, active)) {
+			pi.appendEntry(SETTLED_ENTRY, { generation: h.generation, ids: active, track: true });
 		}
-		checkDue();
+		const reached = h.loops >= nextLoop;
+		if (reached) nextLoop = nextCheckpoint(h.loops);
+		opportunity(reached && h.loops % CHECK_INTERVAL === 0);
+		observe(from);
 	});
 	pi.on("session_tree", (_event, from) => {
 		if (!retired() && sid(from) === sid(ctx!)) reset(from);
@@ -545,7 +697,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		if (!retired() && sid(from) === sid(ctx!)) {
 			ctx = from;
 			checkpoint();
-			arm();
+			opportunity();
 		}
 	});
 	pi.on("session_shutdown", (_event, from) => {
@@ -556,7 +708,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			checkpoint();
 			root = undefined;
 			ctx = undefined;
-			retire();
+			revoke();
 			stopActivity?.();
 			stopActivity = undefined;
 			void runtime?.then((instance) => instance.dispose()).catch(() => {});
@@ -570,15 +722,10 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	pi.registerCommand("cancel-todo-audit", {
 		description: "Cancel background TODO audits for this session without stopping the agent",
 		handler: async (_args, from) => {
-			if (retired() || sid(from) !== sid(ctx!) || (!queue.size && !running.size)) return;
-			const h = history();
-			const ids = [...queue.values(), ...running.values()].flatMap((job) => job.ids);
-			retire();
-			for (const id of ids) {
-				const version = h.items.get(id)?.revision;
-				if (version) retry.set(overdueKey(id, version), { loops: h.loops, workMs: clock.at() });
-			}
-			arm();
+			if (!owns(from) || disabled() || (!pending && (!running || running.abort.signal.aborted))) return;
+			revoke();
+			defer(history());
+			opportunity();
 			from.ui.notify("Cancelled this session’s background TODO reviews.", "info");
 		},
 	});
@@ -599,11 +746,16 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			}
 			if (!retired() && sid(from) === sid(ctx!)) {
 				ctx = from;
-				checkDue();
+				opportunity(true);
 			}
 		},
 	});
 	return (id: string) => {
-		if (!retired() && sid(ctx!) === id) checkpoint();
+		if (retired() || sid(ctx!) !== id) return;
+		checkpoint();
+		// The owner writes the canonical board synchronously after this callback.
+		queueMicrotask(() => {
+			if (!retired() && sid(ctx!) === id) opportunity();
+		});
 	};
 }

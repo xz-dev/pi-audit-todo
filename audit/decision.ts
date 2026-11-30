@@ -48,21 +48,29 @@ function knownIds(x: unknown, board: readonly Task[]): x is number[] {
 		x.every((v) => Number.isSafeInteger(v) && board.some((task) => task.id === v && task.status !== "deleted"))
 	);
 }
-function patch(x: unknown, id: number, board: readonly Task[]): TaskMutationParams | undefined {
+// Only echo identifier-shaped values, never untrusted tool payloads or transcript fragments.
+function label(value: string): string {
+	return /^[a-z\d_:.#-]{1,48}$/i.test(value) ? value : "<invalid identifier>";
+}
+
+function patch(x: unknown, id: number, board: readonly Task[]): TaskMutationParams | string {
 	const p = object(x);
-	if (!p || Object.keys(p).length === 0) return undefined;
+	if (!p || Object.keys(p).length === 0) return `#${id}.patch: expected a nonempty update object.`;
 	const out: TaskMutationParams = { id };
 	for (const [key, value] of Object.entries(p)) {
 		if (key === "description" || key === "activeForm") {
-			if (typeof value !== "string" || value.length > 2000) return undefined;
+			if (typeof value !== "string" || value.length > 2000)
+				return `#${id}.patch.${key}: expected text of at most 2000 characters.`;
 			out[key] = value;
 		} else if (key === "status") {
-			if (value !== "pending" && value !== "completed" && value !== "in_progress") return undefined;
+			if (value !== "pending" && value !== "completed" && value !== "in_progress")
+				return `#${id}.patch.status: expected pending, completed or in_progress.`;
 			out.status = value;
 		} else if (key === "addBlockedBy" || key === "removeBlockedBy") {
-			if (!knownIds(value, board)) return undefined;
+			if (!knownIds(value, board))
+				return `#${id}.patch.${key}: expected an array of existing, non-deleted task IDs.`;
 			out[key] = value;
-		} else return undefined;
+		} else return `#${id}.patch: unsupported field ${label(key)}.`;
 	}
 	return out;
 }
@@ -104,51 +112,72 @@ function reportsCompletion(refs: Evidence, sources: readonly string[], id: numbe
 	});
 }
 
-export function parseChoices(
+export function validateChoices(
 	input: unknown,
 	ids: readonly number[],
 	board: readonly Task[],
 	refs: Evidence,
 	afterCreation: (id: number, ref: string) => boolean = () => true,
 	freshActiveSource: (id: number, ref: string) => boolean = () => false,
-): Choice[] | undefined {
+): { valid: true; value: Choice[] } | { valid: false; error: string } {
+	const invalid = (error: string) => ({ valid: false as const, error });
 	const choices = object(input)?.items;
-	if (!Array.isArray(choices) || choices.length !== ids.length) return undefined;
+	if (!Array.isArray(choices)) return invalid("items: expected an array of decisions, one per requested ID.");
 	const remaining = new Set(ids);
 	const out: Choice[] = [];
-	for (const raw of choices) {
+	for (const [index, raw] of choices.entries()) {
 		const value = object(raw);
-		if (!value || typeof value.id !== "number" || !remaining.delete(value.id)) return undefined;
+		if (!value || typeof value.id !== "number" || !Number.isSafeInteger(value.id))
+			return invalid(`items[${index}].id: expected a requested integer ID.`);
 		const { id, kind, reason, sources } = value;
-		if (typeof reason !== "string" || !reason.trim() || reason.length > 700) return undefined;
+		if (!remaining.delete(id))
+			return invalid(ids.includes(id) ? `items: repeated #${id}.` : `items: unexpected #${id}.`);
+		if (typeof reason !== "string" || !reason.trim() || reason.length > 700)
+			return invalid(`#${id}.reason: expected a nonblank reason of at most 700 characters.`);
 		if (!Array.isArray(sources) || sources.length > 8 || !sources.every((ref) => typeof ref === "string"))
-			return undefined;
+			return invalid(`#${id}.sources: expected an array of at most eight original record IDs.`);
 		const activeKeep = kind === "keep" && board.some((task) => task.id === id && task.status === "in_progress");
 		const original = sources.filter((ref) => refs.has(ref));
-		if (!activeKeep && original.length !== sources.length) return undefined;
+		if (!activeKeep && original.length !== sources.length) {
+			const index = sources.findIndex((ref) => !refs.has(ref));
+			return invalid(
+				`#${id}.sources[${index}]: unknown original record ${label(sources[index])}. Use an original message's reference label.`,
+			);
+		}
 		const eligible = original.filter((ref) => afterCreation(id, ref));
 		const item = { id, reason: reason.trim(), sources: original };
 		if (activeKeep && !original.some((ref) => freshActiveSource(id, ref))) {
 			out.push({ ...item, kind: "unverified", reason: "No fresh original evidence of ongoing work on this item." });
 		} else if (kind === "keep" || kind === "unverified") out.push({ ...item, kind });
 		else if (kind === "delete") {
-			if (!authorized(refs, eligible, id, "delete")) return undefined;
+			if (!authorized(refs, eligible, id, "delete"))
+				return invalid(`#${id}.sources: deletion requires a matching latest user directive.`);
 			out.push({ ...item, kind });
 		} else if (kind === "update") {
 			const fields = patch(value.patch, id, board);
+			if (typeof fields === "string") return invalid(fields);
+			if (!sources.length) return invalid(`#${id}.sources: an update requires at least one original record.`);
+			if (fields.status === "in_progress" && !authorized(refs, eligible, id, "activate"))
+				return invalid(`#${id}.patch.status: activation requires a matching latest user directive.`);
 			if (
-				!fields ||
-				!sources.length ||
-				(fields.status === "in_progress" && !authorized(refs, eligible, id, "activate")) ||
-				(fields.status === "completed" &&
-					!authorized(refs, eligible, id, "complete") &&
-					!reportsCompletion(refs, eligible, id))
+				fields.status === "completed" &&
+				!authorized(refs, eligible, id, "complete") &&
+				!reportsCompletion(refs, eligible, id)
 			)
-				return undefined;
+				return invalid(
+					`#${id}.patch.status: completion requires a whole-item report or a matching latest user directive.`,
+				);
 			out.push({ ...item, kind, patch: fields });
-		} else return undefined;
+		} else return invalid(`#${id}.kind: expected keep, update, delete or unverified.`);
 	}
-	return remaining.size ? undefined : out;
+	return remaining.size
+		? invalid(`items: missing #${remaining.values().next().value}. Include every requested ID exactly once.`)
+		: { valid: true, value: out };
+}
+
+export function parseChoices(...args: Parameters<typeof validateChoices>): Choice[] | undefined {
+	const result = validateChoices(...args);
+	return result.valid ? result.value : undefined;
 }
 
 export function makePrompt(
