@@ -274,7 +274,7 @@ it.each([false, true])("recovers setup and corrects text in one child; receipt f
 			vi.mocked(h.pi.sendMessage).mockImplementationOnce(() => {
 				throw new Error("receipt unavailable");
 			});
-		await h.loops(8);
+		await h.loops(28);
 		h.board([row(1, "in_progress"), row(2)]);
 		await h.loop();
 		h.board([row(1, "in_progress"), row(2, "in_progress")]);
@@ -312,7 +312,7 @@ it.each(["loops", "work time"])("reports final setup failure once and honors bac
 		);
 		expect(createRuntime).toHaveBeenCalledTimes(3);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
-		await h.loops(9);
+		await h.loops(29);
 		const olderAnchor = h.branch.at(-1)!.id;
 		const tool = h.openTool();
 		h.advance(59_999);
@@ -344,7 +344,7 @@ it("writes a private result through the board once, keeps siblings with reasons,
 	try {
 		await h.start();
 		await h.startWork();
-		await h.loops(8);
+		await h.loops(28);
 		const a = row(1, "in_progress");
 		h.board([a, row(2)]);
 		const progress = await h.loop("Task #1 is actively debugging the failing fixture tests.");
@@ -386,7 +386,7 @@ it.each([keep(1), unverified(1, "The parser is underway, but its integration is 
 		const h = harness();
 		try {
 			await h.start();
-			await h.loops(8);
+			await h.loops(28);
 			h.board([row(1, "in_progress"), row(2), row(3)]);
 			await h.loop();
 			h.board([row(1, "in_progress"), row(2, "in_progress"), row(3)]);
@@ -428,7 +428,7 @@ it("does not renew a dependent item after its prerequisite changes in the same b
 	const h = harness();
 	try {
 		await h.start();
-		await h.loops(8);
+		await h.loops(28);
 		h.board([row(1, "in_progress"), { ...row(2), blockedBy: [1] }]);
 		await h.loop();
 		h.respond(() => ({
@@ -598,7 +598,7 @@ it("keeps the manual check from aging a loop-zero item until its 31st tool-only 
 	}
 });
 
-it("checks a fresh attachment without a call, resumes at 467 once and next collects at 470", async () => {
+it("checks a fresh attachment without a call, resumes at 467 once and next collects at 480", async () => {
 	const h = harness();
 	try {
 		await h.start();
@@ -614,11 +614,11 @@ it("checks a fresh attachment without a call, resumes at 467 once and next colle
 		expect(replayAudit(h.branch).loops).toBe(467);
 		expect(h.requests()).toEqual([[1]]);
 		await h.emit("session_tree");
-		await h.loops(2);
+		await h.loops(12);
 		expect(h.requests()).toEqual([[1]]);
 		await h.loops(1);
 		await flush();
-		expect(replayAudit(h.branch).loops).toBe(470);
+		expect(replayAudit(h.branch).loops).toBe(480);
 		expect(h.requests()).toEqual([[1], [2]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledTimes(2);
 	} finally {
@@ -767,31 +767,31 @@ it.each([
 	}
 });
 
-it("holds checks at 10 and 20 behind an open prefix and asks for {2,3,4} exactly once at 27", async () => {
+it("holds checks at 30 and 60 behind an open prefix and asks for {2,3,4} exactly once at 67", async () => {
 	const h = harness();
 	try {
 		await h.start();
 		h.board([row(2, "in_progress"), row(3)]);
-		await h.loops(9);
+		await h.loops(29);
 		const tool = h.openTool();
 		h.board([row(2, "in_progress"), row(3, "in_progress")]);
 		await h.loops(1);
-		expect(replayAudit(h.branch).loops).toBe(10);
-		await h.loops(9);
+		expect(replayAudit(h.branch).loops).toBe(30);
+		await h.loops(29);
 		h.board([row(2, "in_progress"), row(3, "in_progress"), row(4, "in_progress")]);
 		const source = await h.loop("Separate test jobs are running for #2, #3 and #4.");
-		expect(replayAudit(h.branch).loops).toBe(20);
+		expect(replayAudit(h.branch).loops).toBe(60);
 		await h.loops(6);
 		expect(h.run).not.toHaveBeenCalled();
 		h.respond(() => ({ items: [2, 3, 4].map((id) => keep(id, [source])) }));
 		h.closeTool(tool);
 		await h.settle();
 		await flush();
-		expect(replayAudit(h.branch).loops).toBe(27);
+		expect(replayAudit(h.branch).loops).toBe(67);
 		expect(h.requests()).toEqual([[2, 3, 4]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
 		await h.emit("session_tree");
-		await h.loops(3);
+		await h.loops(23);
 		expect(h.requests()).toEqual([[2, 3, 4]]);
 	} finally {
 		await h.close();
@@ -819,7 +819,7 @@ it("makes one actual private initial prompt and one receipt for all 37 overdue I
 	try {
 		await h.start();
 		h.board(ids.map((id) => row(id)));
-		await h.loops(39);
+		await h.loops(59);
 		expect(h.run).not.toHaveBeenCalled();
 		const tool = h.openTool("New progress details for the overdue batch.");
 		expect(h.run).not.toHaveBeenCalled();
@@ -997,7 +997,7 @@ it.each(["pending", "in flight"])("delays a manually cancelled %s demand even on
 	try {
 		await h.start();
 		h.board([row(1)]);
-		await h.loops(39);
+		await h.loops(59);
 		const tool = mode === "pending" ? h.openTool("New progress details for #1.") : undefined;
 		h.respond(() => obsolete.promise);
 		if (tool) await h.command("todo-audit");
@@ -1006,13 +1006,13 @@ it.each(["pending", "in flight"])("delays a manually cancelled %s demand even on
 		await h.command("cancel-todo-audit");
 		expect(h.run.mock.calls.every(([opts]) => opts.signal?.aborted)).toBe(true);
 		expect(h.branch.find((entry) => entry.type === "custom" && entry.customType === DELAY_ENTRY)).toMatchObject({
-			data: expect.objectContaining({ loops: tool ? 39 : 40 }),
+			data: expect.objectContaining({ loops: tool ? 59 : 60 }),
 		});
 		if (tool) h.closeTool(tool);
 		obsolete.resolve({ items: [keep(1)] });
 		await flush();
 		await h.emit("session_tree");
-		await h.loops(tool ? 8 : 9);
+		await h.loops(tool ? 28 : 29);
 		await h.command("todo-audit");
 		expect(h.run).toHaveBeenCalledTimes(tool ? 0 : 1);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
@@ -1096,7 +1096,7 @@ it("drains a blocked checkpoint when compaction finds a usable prefix without re
 	try {
 		await h.start();
 		h.board([row(1)]);
-		await h.loops(39);
+		await h.loops(59);
 		const tool = h.openTool("New progress details for #1.");
 		await h.loops(1);
 		await h.emit("session_compact");
@@ -1194,7 +1194,7 @@ it("re-asks both active items after a same-membership revision edit skips the co
 	const first = deferred<unknown>();
 	try {
 		await h.start();
-		await h.loops(9);
+		await h.loops(29);
 		const active = [row(1, "in_progress"), row(2, "in_progress")];
 		h.board(active);
 		h.respond(() => first.promise);
@@ -1276,7 +1276,7 @@ it.each([false, true])(
 			await h.start();
 			const due = [{ ...row(3), blockedBy: [6] }, row(4), row(5)];
 			h.board(due);
-			await h.loops(35);
+			await h.loops(55);
 			const active = [row(1, "in_progress"), row(2, "in_progress")];
 			h.board([...due, ...active, row(6)]);
 			h.respond(() => first.promise);
@@ -1349,23 +1349,27 @@ it("collects 18/19/20 activations together and resumes only the unverified part 
 		h.board(tasks.slice(0, 2));
 		await h.loop("#19 has a separate running job.");
 		expect(h.requests()).toEqual([]);
-		h.respond(() => ({ items: [keep(18, [h.lastReport()]), keep(19, [h.lastReport()]), keep(20)] }));
+		h.respond(() => ({ items: [keep(18, [h.lastReport()]), keep(19, [h.lastReport()]), keep(20), keep(30, [h.lastReport()])] }));
 		h.board(tasks);
 		await h.loop("The #18 and #19 jobs remain underway; work reported for #20 is unclear.");
+		expect(h.requests()).toEqual([]);
+		await h.loops(9);
+		h.board([...tasks, row(30, "in_progress")]);
+		await h.loop("A fourth job starts for #30 alongside the others.");
 		await flush();
-		expect(h.requests()).toEqual([[18, 19, 20]]);
+		expect(h.requests()).toEqual([[18, 19, 20, 30]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
 		await h.close();
 		h.select([...h.branch]);
 		await h.emit("session_start");
 		await h.loops(10);
 		await h.command("todo-audit");
-		expect(h.requests()).toEqual([[18, 19, 20]]);
+		expect(h.requests()).toEqual([[18, 19, 20, 30]]);
 		h.respond(() => ({ items: [keep(20, [h.lastReport()])] }));
 		await h.loop("#20's independent job has now completed step one and continues step two.");
 		await h.command("todo-audit");
 		await flush();
-		expect(h.requests()).toEqual([[18, 19, 20], [20]]);
+		expect(h.requests()).toEqual([[18, 19, 20, 30], [20]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledTimes(2);
 		expect(replayAudit(h.branch).activations.size).toBe(0);
 	} finally {
@@ -1403,7 +1407,7 @@ it("reconciles a compaction that replaced the live anchor without running two in
 	try {
 		await h.start();
 		h.board([row(1)]);
-		await h.loops(39);
+		await h.loops(59);
 		h.respond(() => old.promise);
 		const anchor = await h.loop();
 		expect(h.run.mock.calls[0][0].fork.anchorId).toBe(anchor);

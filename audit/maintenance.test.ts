@@ -42,20 +42,20 @@ const active = (id: number) => item(id, "in_progress");
 
 it("folds loops 18, 19 and 20 into the next absolute checkpoint with its final active group", () => {
 	let checkpoint = nextCheckpoint(17);
-	expect(checkpoint).toBe(20);
+	expect(checkpoint).toBe(30);
 	const path: SessionEntry[] = [];
 	const checks: number[][] = [];
-	for (const loop of [18, 19, 20]) {
-		const ids = [18, 19, 20].filter((id) => id <= loop);
+	for (const loop of [18, 19, 20, 30]) {
+		const ids = [18, 19, 20, 30].filter((id) => id <= loop);
 		path.push(board(`board-${loop}`, ids.map(active)), settled(String(loop), ...ids));
 		if (loop >= checkpoint) {
 			checks.push([...collectTargets({ ...replayAudit(path), loops: loop }, 0).concurrent]);
 			checkpoint = nextCheckpoint(loop);
 		}
 	}
-	expect(checks).toEqual([[18, 19, 20]]);
-	expect(checkpoint).toBe(30);
-	expect(nextCheckpoint(467)).toBe(470);
+	expect(checks).toEqual([[18, 19, 20, 30]]);
+	expect(checkpoint).toBe(60);
+	expect(nextCheckpoint(467)).toBe(480);
 });
 
 it("combines due and surviving active revisions, drops a transient activation, and includes a replacement at two active", () => {
