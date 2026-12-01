@@ -11,7 +11,10 @@
 		"resolveJsonModule": true,
 		"allowImportingTsExtensions": true,
 		"noEmit": true,
-		"types": ["node"]
+		"types": ["node"],
+		"paths": {
+			"@juicesharp/rpiv-test-utils": ["./test-utils/index.ts"]
+		}
 	},
 	"include": ["**/*.ts", "vitest.config.ts"],
 	"exclude": ["node_modules", "dist"]
