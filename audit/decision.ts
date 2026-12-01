@@ -1,4 +1,5 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { PayloadValidation } from "pi-extension-utils/private-inquiry";
 import type { Task, TaskMutationParams } from "../tool/types.ts";
 
 export type Choice =
@@ -53,26 +54,31 @@ function label(value: string): string {
 	return /^[a-z\d_:.#-]{1,48}$/i.test(value) ? value : "<invalid identifier>";
 }
 
-function patch(x: unknown, id: number, board: readonly Task[]): TaskMutationParams | string {
+function invalid(error: string, field?: string, item?: string, issue: "invalid" | "missing" | "unexpected" = "invalid", reference?: string) {
+	return { valid: false as const, error, rejection: { kind: "schema" as const, issue, ...(field ? { field } : {}), ...(item ? { item } : {}), ...(reference ? { reference } : {}) } };
+}
+
+function patch(x: unknown, id: number, board: readonly Task[]): { patch: TaskMutationParams } | ReturnType<typeof invalid> {
+	const item = `#${id}`;
 	const p = object(x);
-	if (!p || Object.keys(p).length === 0) return `#${id}.patch: expected a nonempty update object.`;
+	if (!p || Object.keys(p).length === 0) return invalid(`${item}.patch: expected a nonempty update object.`, "patch", item);
 	const out: TaskMutationParams = { id };
 	for (const [key, value] of Object.entries(p)) {
 		if (key === "description" || key === "activeForm") {
 			if (typeof value !== "string" || value.length > 2000)
-				return `#${id}.patch.${key}: expected text of at most 2000 characters.`;
+				return invalid(`${item}.patch.${key}: expected text of at most 2000 characters.`, `patch.${key}`, item);
 			out[key] = value;
 		} else if (key === "status") {
 			if (value !== "pending" && value !== "completed" && value !== "in_progress")
-				return `#${id}.patch.status: expected pending, completed or in_progress.`;
+				return invalid(`${item}.patch.status: expected pending, completed or in_progress.`, "patch.status", item);
 			out.status = value;
 		} else if (key === "addBlockedBy" || key === "removeBlockedBy") {
 			if (!knownIds(value, board))
-				return `#${id}.patch.${key}: expected an array of existing, non-deleted task IDs.`;
+				return invalid(`${item}.patch.${key}: expected an array of existing, non-deleted task IDs.`, `patch.${key}`, item);
 			out[key] = value;
-		} else return `#${id}.patch: unsupported field ${label(key)}.`;
+		} else return invalid(`${item}.patch: unsupported field ${label(key)}.`, "patch", item);
 	}
-	return out;
+	return { patch: out };
 }
 
 type Evidence = ReturnType<typeof evidence>;
@@ -119,29 +125,31 @@ export function validateChoices(
 	refs: Evidence,
 	afterCreation: (id: number, ref: string) => boolean = () => true,
 	freshActiveSource: (id: number, ref: string) => boolean = () => false,
-): { valid: true; value: Choice[] } | { valid: false; error: string } {
-	const invalid = (error: string) => ({ valid: false as const, error });
+): PayloadValidation<Choice[]> {
 	const choices = object(input)?.items;
-	if (!Array.isArray(choices)) return invalid("items: expected an array of decisions, one per requested ID.");
+	if (!Array.isArray(choices)) return invalid("items: expected an array of decisions, one per requested ID.", "items");
 	const remaining = new Set(ids);
 	const out: Choice[] = [];
 	for (const [index, raw] of choices.entries()) {
 		const value = object(raw);
 		if (!value || typeof value.id !== "number" || !Number.isSafeInteger(value.id))
-			return invalid(`items[${index}].id: expected a requested integer ID.`);
+			return invalid(`items[${index}].id: expected a requested integer ID.`, "items.id");
 		const { id, kind, reason, sources } = value;
+		const taskId = `#${id}`;
 		if (!remaining.delete(id))
-			return invalid(ids.includes(id) ? `items: repeated #${id}.` : `items: unexpected #${id}.`);
+			return invalid(ids.includes(id) ? `items: repeated ${taskId}.` : `items: unexpected ${taskId}.`, undefined, taskId, "unexpected");
 		if (typeof reason !== "string" || !reason.trim() || reason.length > 700)
-			return invalid(`#${id}.reason: expected a nonblank reason of at most 700 characters.`);
+			return invalid(`${taskId}.reason: expected a nonblank reason of at most 700 characters.`, "reason", taskId);
 		if (!Array.isArray(sources) || sources.length > 8 || !sources.every((ref) => typeof ref === "string"))
-			return invalid(`#${id}.sources: expected an array of at most eight original record IDs.`);
+			return invalid(`${taskId}.sources: expected an array of at most eight original record IDs.`, "sources", taskId);
 		const activeKeep = kind === "keep" && board.some((task) => task.id === id && task.status === "in_progress");
 		const original = sources.filter((ref) => refs.has(ref));
 		if (!activeKeep && original.length !== sources.length) {
 			const index = sources.findIndex((ref) => !refs.has(ref));
+			const reference = label(sources[index]);
 			return invalid(
-				`#${id}.sources[${index}]: unknown original record ${label(sources[index])}. Use an original message's reference label.`,
+				`${taskId}.sources[${index}]: unknown original record ${reference}. Use an original message's reference label.`,
+				"sources", taskId, "invalid", reference,
 			);
 		}
 		const eligible = original.filter((ref) => afterCreation(id, ref));
@@ -151,28 +159,30 @@ export function validateChoices(
 		} else if (kind === "keep" || kind === "unverified") out.push({ ...item, kind });
 		else if (kind === "delete") {
 			if (!authorized(refs, eligible, id, "delete"))
-				return invalid(`#${id}.sources: deletion requires a matching latest user directive.`);
+				return invalid(`${taskId}.sources: deletion requires a matching latest user directive.`, "sources", taskId);
 			out.push({ ...item, kind });
 		} else if (kind === "update") {
-			const fields = patch(value.patch, id, board);
-			if (typeof fields === "string") return invalid(fields);
-			if (!sources.length) return invalid(`#${id}.sources: an update requires at least one original record.`);
+			const parsed = patch(value.patch, id, board);
+			if ("rejection" in parsed) return parsed;
+			const fields = parsed.patch;
+			if (!sources.length) return invalid(`${taskId}.sources: an update requires at least one original record.`, "sources", taskId, "missing");
 			if (fields.status === "in_progress" && !authorized(refs, eligible, id, "activate"))
-				return invalid(`#${id}.patch.status: activation requires a matching latest user directive.`);
+				return invalid(`${taskId}.patch.status: activation requires a matching latest user directive.`, "patch.status", taskId);
 			if (
 				fields.status === "completed" &&
 				!authorized(refs, eligible, id, "complete") &&
 				!reportsCompletion(refs, eligible, id)
 			)
 				return invalid(
-					`#${id}.patch.status: completion requires a whole-item report or a matching latest user directive.`,
+					`${taskId}.patch.status: completion requires a whole-item report or a matching latest user directive.`,
+					"patch.status", taskId,
 				);
 			out.push({ ...item, kind, patch: fields });
-		} else return invalid(`#${id}.kind: expected keep, update, delete or unverified.`);
+		} else return invalid(`${taskId}.kind: expected keep, update, delete or unverified.`, "kind", taskId);
 	}
-	return remaining.size
-		? invalid(`items: missing #${remaining.values().next().value}. Include every requested ID exactly once.`)
-		: { valid: true, value: out };
+	if (!remaining.size) return { valid: true, value: out };
+	const missing = `#${remaining.values().next().value}`;
+	return invalid(`items: missing ${missing}. Include every requested ID exactly once.`, undefined, missing, "missing");
 }
 
 export function parseChoices(...args: Parameters<typeof validateChoices>): Choice[] | undefined {

@@ -1,6 +1,9 @@
-import { writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fauxProvider } from "@earendil-works/pi-ai";
-import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionUIContext, SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { createMockCtx, createMockPi } from "@juicesharp/rpiv-test-utils";
 import {
 	type PrivateChildSession,
@@ -232,11 +235,54 @@ function harness(enabled = true, liveRuntime?: () => Promise<PrivateRuntime>) {
 
 afterEach(() => vi.useRealTimers());
 
+it.each([
+	["missing-submission", "No result was submitted"],
+	["mixed-submission", "mixed with another tool call"],
+	["wrong-destination", "did not target the designated result file"],
+	["schema", "Invalid #31.sources. Rejected reference: fake-ref."],
+] as const)("reasks privately with specific feedback for %s", async (kind, message) => {
+	const prompts: string[] = [];
+	const fork = vi.fn<PrivateRuntime["fork"]>().mockImplementation(async ({ resultFile }) => {
+		const messages: unknown[] = [];
+		return {
+			sessionId: "correction-child", messages,
+			get attemptRejection() { return prompts.length === 1 && kind !== "schema" ? kind : undefined; },
+			get attemptError() { return prompts.length === 1 && kind !== "schema" ? "ignored legacy error with PRIVATE arguments" : undefined; },
+			async prompt(text: string) {
+				prompts.push(text);
+				if (prompts.length === 1 && kind === "schema") {
+					await writeFile(resultFile, JSON.stringify({ items: [{ ...keep(31, ["fake-ref"]), kind: "update", patch: { status: "pending" } }] }));
+				} else if (prompts.length === 2) {
+					await writeFile(resultFile, JSON.stringify({ items: [keep(31)] }));
+				}
+				messages.push({ role: "assistant", stopReason: "stop" });
+			},
+			abort: async () => {}, dispose: async () => {},
+		} as unknown as PrivateChildSession;
+	});
+	const h = harness(true, async () => ({ fork, dispose() {} }));
+	try {
+		await h.start();
+		h.board([row(31)]);
+		await h.loops(31);
+		await h.command("todo-audit");
+		await vi.waitFor(() => expect(h.pi.sendMessage).toHaveBeenCalledOnce());
+		expect(fork).toHaveBeenCalledOnce();
+		expect(prompts).toHaveLength(2);
+		expect(prompts[1]).toContain(message);
+		expect(prompts[1]).toContain("Call write alone");
+		expect(prompts[1]).not.toContain("PRIVATE");
+	} finally {
+		await h.close();
+	}
+});
+
 it.each([false, true])("recovers setup and corrects text in one child; receipt failure=%s", async (failReceipt) => {
 	const prompts: string[] = [];
 	const createRuntime = vi.fn<() => Promise<PrivateRuntime>>();
 	const fork = vi.fn<PrivateRuntime["fork"]>();
 	const h = harness(true, createRuntime);
+	Object.assign(h.ctx, { mode: "rpc" });
 	fork.mockImplementation(async ({ resultFile }) => {
 		const messages: unknown[] = [];
 		return {
@@ -285,12 +331,97 @@ it.each([false, true])("recovers setup and corrects text in one child; receipt f
 		expect(prompts[1]).toContain("Call write alone");
 		expect(fork).toHaveBeenCalledOnce();
 		expect(createRuntime).toHaveBeenCalledTimes(2);
-		expect(vi.mocked(h.ctx.ui.notify).mock.calls.filter(([text]) => text.includes("invalid; retrying"))).toEqual([
-			[expect.stringContaining("answer 1/3"), "warning"],
-		]);
+		if (failReceipt) {
+			expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("could not finish processing"), "warning");
+		} else {
+			expect(h.ctx.ui.notify).not.toHaveBeenCalled();
+		}
+		expect(h.ctx.ui.setStatus).toHaveBeenCalledWith("pi-audit-todo:progress", expect.stringContaining("correcting | child 2/3, answer 2/3"));
+		expect(h.ctx.ui.setStatus).toHaveBeenLastCalledWith("pi-audit-todo:progress", undefined);
 		expect(vi.mocked(h.pi.sendMessage).mock.calls[0]?.[1]).toMatchObject({ triggerTurn: false });
 	} finally {
 		await h.close();
+	}
+});
+
+it("keeps below-editor audit status isolated and clears it on a branch switch", async () => {
+	const waiting = deferred<void>();
+	const firstPrompt = deferred<void>();
+	const h = harness(true, async () => ({
+		async fork({ resultFile }) {
+			const messages: unknown[] = [];
+			return {
+				sessionId: "owned-tui-job", messages,
+				async prompt() {
+					firstPrompt.resolve(undefined);
+					await waiting.promise;
+					await writeFile(resultFile, JSON.stringify({ items: [keep(31)] }));
+					messages.push({ role: "assistant", stopReason: "stop" });
+				},
+				abort: async () => waiting.resolve(undefined),
+				dispose: async () => {},
+			} as unknown as PrivateChildSession;
+		},
+		dispose() {},
+	}));
+	Object.assign(h.ctx, { mode: "tui" });
+	try {
+		await h.start();
+		h.board([row(31)]);
+		await h.loops(31);
+		await h.command("todo-audit");
+		await firstPrompt.promise;
+		const widget = vi.mocked(h.ctx.ui.setWidget).mock.calls[0];
+		expect(widget).toEqual(["pi-audit-todo:progress", expect.any(Function), { placement: "belowEditor" }]);
+		const factory = widget?.[1] as Exclude<Parameters<ExtensionUIContext["setWidget"]>[1], undefined | string[]>;
+		const ui = factory({ requestRender: vi.fn() } as never, h.ctx.ui.theme);
+		const rendered = ui.render(44).map(stripTerminalSequences).join("\n");
+		expect(rendered).toContain("TODO audit | waiting for model | C1/3 A1/3");
+		expect(visibleWidth(rendered)).toBeLessThanOrEqual(44);
+		await h.emit("session_tree");
+		expect(h.ctx.ui.setWidget).toHaveBeenLastCalledWith("pi-audit-todo:progress", undefined);
+		expect(ui.render(100)).toEqual([]);
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+	} finally {
+		waiting.resolve(undefined);
+		await h.close();
+	}
+});
+
+it("reports only the bounded final execution error and verified child path", async () => {
+	const file = await mkdtemp(join(process.platform === "win32" ? tmpdir() : "/var/tmp", "todo-audit-session-"));
+	const sessionFile = join(file, "private.jsonl");
+	const fork = vi.fn<PrivateRuntime["fork"]>();
+	const h = harness(true, async () => ({ fork, dispose() {} }));
+	try {
+		await writeFile(sessionFile, "{}\n");
+		fork.mockImplementation(async () => {
+			const earlier = fork.mock.calls.length < 3;
+			return {
+				sessionId: "failed-child", sessionFile,
+				messages: [],
+				async prompt() { throw new Error(earlier ? "EARLIER_FAILURE" : `final execution error\n${"非常长的细节 ".repeat(80)}\nELIDED_TAIL`); },
+				abort: async () => {}, dispose: async () => {},
+			} as unknown as PrivateChildSession;
+		});
+		await h.start();
+		h.board([row(31)]);
+		await h.loops(31);
+		await h.command("todo-audit");
+		await vi.waitFor(() => expect(h.ctx.ui.notify).toHaveBeenCalledOnce());
+		expect(fork).toHaveBeenCalledTimes(3);
+		const diagnostic = vi.mocked(h.ctx.ui.notify).mock.calls[0]?.[0] ?? "";
+		const [summary, first, second, path, extra] = diagnostic.split("\n");
+		expect(summary).toMatch(/ended in an execution error/);
+		expect(first).toContain("Last error: final execution error");
+		expect(second).toMatch(/…$/);
+		expect(path).toBe(`Private session JSONL retained: ${sessionFile}`);
+		expect(extra).toBeUndefined();
+		expect(diagnostic).not.toMatch(/EARLIER_FAILURE|ELIDED_TAIL/);
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+	} finally {
+		await h.close();
+		await rm(file, { recursive: true, force: true });
 	}
 });
 
@@ -932,10 +1063,10 @@ it.each(["before failure", "during cooldown"])(
 			expect(prompts.map((attempt) => attempt.length)).toEqual([3, 3, 3]);
 			for (const [first, ...corrections] of prompts) {
 				expect(first).toContain("each of these IDs: 1, 2.");
-				for (const correction of corrections) expect(correction).toContain("items: missing #1");
+				for (const correction of corrections) expect(correction).toContain("Missing #1.");
 			}
 			expect(h.run.mock.calls[0][0].fork.profile).toEqual({ kind: "read-only-evidence", maxHelperCalls: 4 });
-			expect(h.ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("items: missing #1"), "warning");
+			expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/Result corrections exhausted[\s\S]*Missing\s+#1\./), "warning");
 			expect(h.pi.sendMessage).not.toHaveBeenCalled();
 			expect(replayAudit(h.branch).reviews.size).toBe(0);
 			expect(vi.getTimerCount()).toBe(1);
@@ -962,7 +1093,7 @@ it.each(["before failure", "during cooldown"])(
 				expect(prompts.map((attempt) => attempt.length)).toEqual([3, 3, 3, 3, 3, 3]);
 				for (const [first, ...corrections] of prompts.slice(3)) {
 					expect(first).toContain("each of these IDs: 1, 2, 3, 4.");
-					for (const correction of corrections) expect(correction).toContain("items: missing #1");
+					for (const correction of corrections) expect(correction).toContain("Missing #1.");
 				}
 				expect(h.pi.sendMessage).not.toHaveBeenCalled();
 				expect(replayAudit(h.branch).reviews.size).toBe(0);

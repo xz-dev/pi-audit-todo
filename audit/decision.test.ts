@@ -11,12 +11,13 @@ it("tells the retrying reviewer which reference to replace, without accepting it
 	expect(check(update("fork-42"), keep(39))).toEqual({
 		valid: false,
 		error: expect.stringMatching(/#31\.sources.*fork-42/),
+		rejection: { kind: "schema", issue: "invalid", item: "#31", field: "sources", reference: "fork-42" },
 	});
 	expect(check(update("e1"), keep(39))).toMatchObject({ valid: true });
 });
 
 it("distinguishes missing, repeated and unexpected task identities", () => {
-	expect(check(keep(31))).toMatchObject({ valid: false, error: expect.stringMatching(/missing.*#39/i) });
+	expect(check(keep(31))).toMatchObject({ valid: false, error: expect.stringMatching(/missing.*#39/i), rejection: { kind: "schema", issue: "missing", item: "#39" } });
 	expect(check(keep(31), keep(31))).toMatchObject({ valid: false, error: expect.stringMatching(/repeat.*#31/i) });
 	expect(check(keep(31), keep(98))).toMatchObject({ valid: false, error: expect.stringMatching(/unexpected.*#98/i) });
 });

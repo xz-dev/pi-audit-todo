@@ -1,13 +1,19 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { probePiAgentState } from "pi-extension-utils/pi-agent-state";
 import {
 	captureAnchor,
-	INVALID_ATTEMPT_LIMIT,
 	type PrivateRuntime,
-	type PrivateSessionEvidence,
 	runPrivateInquiry,
 } from "pi-extension-utils/private-inquiry";
+import {
+	buildInquiryCorrection,
+	describeInquiryRejection,
+	formatInquiryFailure,
+	formatInquiryProgress,
+	inquiryFailureSummary,
+	type InquiryProgress,
+} from "pi-extension-utils/private-inquiry-feedback";
 import { getState, sid } from "../state/store.ts";
 import { commitTodo } from "../todo.ts";
 import { sanitizeTerminalText } from "../tool/sanitize.ts";
@@ -39,6 +45,7 @@ import {
 } from "./history.ts";
 
 const RECEIPT = "pi-audit-todo";
+const PROGRESS_KEY = "pi-audit-todo:progress";
 const RETRY_WORK_MS = 60_000;
 const WHOLE_ATTEMPT_LIMIT = 3;
 const domain = createActivityDomain();
@@ -120,24 +127,22 @@ function changes(before: Task | undefined, after: Task | undefined): string {
 	return fields.join("; ") || "updated";
 }
 
-function noticeLine(text: string): string {
-	return truncateToWidth(sanitizeTerminalText(text).trim(), Math.max(1, (process.stdout.columns || 80) - 2));
-}
+type InquiryFailure = Extract<Awaited<ReturnType<typeof runPrivateInquiry>>, { error: string }>;
 
-function failureNotice(error: string, session: PrivateSessionEvidence | undefined): string {
-	const detail = sanitizeTerminalText(error).trim();
-	const path = session?.kind === "available" ? session.path : undefined;
-	const evidence =
-		path && sanitizeTerminalText(path) === path
-			? `Private session JSONL retained: ${path}`
-			: session?.kind === "unavailable" && session.reason === "no-session"
-				? "No private session was created."
-				: `Private session evidence unavailable${session?.kind === "unavailable" ? ` (${session.reason})` : ""}.`;
-	return [
-		`TODO audit: private review failed after ${WHOLE_ATTEMPT_LIMIT} attempts; no unverified result was applied.`,
-		...(detail ? [noticeLine(`Last error: ${detail}`)] : []),
-		evidence,
-	].join("\n");
+function failureNotice(result: InquiryFailure): string {
+	const category = result.kind === "decision-failed" ? "invalid" : result.stage === "setup" ? "setup" : "execution";
+	const error = result.kind === "decision-failed" && result.rejection ? describeInquiryRejection(result.rejection) : result.error;
+	return formatInquiryFailure({
+		summary: `TODO audit: private review failed after ${WHOLE_ATTEMPT_LIMIT} attempts; ${inquiryFailureSummary(category)}. No unverified result was applied.`,
+		error,
+		...(result.session ? { session: result.session } : {}),
+		columns: process.stdout.columns,
+		text: {
+			strip: (text) => text.split("\n").map(sanitizeTerminalText).join("\n"),
+			wrap: wrapTextWithAnsi,
+			truncate: truncateToWidth,
+		},
+	});
 }
 
 /** The only parent write path is the board owner's synchronous tool commit lane. */
@@ -152,6 +157,13 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	let stopActivity: (() => void) | undefined;
 	let runtime: Promise<PrivateRuntime> | undefined;
 	let running: ClaimedInquiry | undefined;
+	let display: {
+		job: ClaimedInquiry;
+		latest: InquiryProgress;
+		redraw?: () => void;
+		tick?: ReturnType<typeof setInterval>;
+		abort: () => void;
+	} | undefined;
 	// Only checks open admission. While it is open, replay supplies the accumulating live target set.
 	let pending = false;
 	let generation: string;
@@ -179,6 +191,62 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			// A notification failure cannot change board or retry authority.
 		}
 	};
+
+	function clearProgress(job: ClaimedInquiry) {
+		if (display?.job !== job) return;
+		const { tick, abort } = display;
+		display = undefined;
+		clearInterval(tick);
+		job.abort.signal.removeEventListener("abort", abort);
+		try {
+			if (job.ctx.mode === "tui") job.ctx.ui.setWidget(PROGRESS_KEY, undefined);
+			else if (job.ctx.mode === "rpc") job.ctx.ui.setStatus(PROGRESS_KEY, undefined);
+		} catch { /* Optional display only. */ }
+	}
+
+	function showProgress(job: ClaimedInquiry, latest: InquiryProgress) {
+		const { ui, mode } = job.ctx;
+		if (running !== job || !current(job) || (mode !== "tui" && mode !== "rpc")) return;
+		if (display?.job === job) {
+			display.latest = latest;
+			display.redraw?.();
+			return;
+		}
+		const state: NonNullable<typeof display> = { job, latest, abort: () => clearProgress(job) };
+		display = state;
+		job.abort.signal.addEventListener("abort", state.abort, { once: true });
+		const text = (width?: number) => formatInquiryProgress(state.latest, {
+			label: "TODO audit",
+			details: true,
+			...(width === undefined ? {} : { width: { columns: width, truncate: truncateToWidth } }),
+		});
+		try {
+			if (mode === "tui") {
+				ui.setWidget(PROGRESS_KEY, (tui, theme) => {
+					state.redraw = () => tui.requestRender();
+					return {
+						render(width) {
+							if (display !== state) return [];
+							const line = text(width);
+							try { return [theme.bg("toolPendingBg", theme.fg("accent", line))]; }
+							catch { return [line]; }
+						},
+						invalidate() {},
+					};
+				}, { placement: "belowEditor" });
+			} else {
+				state.redraw = () => ui.setStatus(PROGRESS_KEY, text());
+				state.redraw();
+			}
+			state.tick = setInterval(() => {
+				try {
+					if (!current(job)) clearProgress(job);
+					else state.redraw?.();
+				} catch { clearProgress(job); }
+			}, 1_000);
+			state.tick.unref?.();
+		} catch { clearProgress(job); }
+	}
 
 	function acquireRuntime(): Promise<PrivateRuntime> {
 		if (runtime) return runtime;
@@ -424,14 +492,11 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					activeCutoffs,
 					freshActiveSource,
 				),
-			correction: (error) =>
-				`No result was accepted: ${error}. Call write alone to write the complete corrected object at the designated result path below; do not submit a text reply.`,
-			onResponse: ({ attempt, outcome }) => {
-				if (outcome.kind !== "invalid" || attempt >= INVALID_ATTEMPT_LIMIT || !current(job)) return;
-				warn(
-					`TODO audit: answer ${attempt}/${INVALID_ATTEMPT_LIMIT} invalid; retrying.\n${noticeLine(outcome.error)}`,
-				);
-			},
+			correction: (_error, _resultFile, rejection) => buildInquiryCorrection(rejection, {
+				kind: "file",
+				schemaReminder: "Include an items array with exactly one decision per requested ID. Cite only supplied original record labels.",
+			}),
+			onProgress: (progress) => showProgress(job, progress),
 		});
 	}
 
@@ -447,13 +512,14 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				settle(job, result.decision, answered);
 			} else {
 				defer(history());
-				warn(failureNotice(result.error, result.session));
+				warn(failureNotice(result));
 			}
 		} catch {
 			if (!current(job)) return;
 			if (!handedOff) defer(history());
 			warn("TODO audit could not finish processing; check the persisted board before retrying.");
 		} finally {
+			clearProgress(job);
 			running = undefined;
 			opportunity(false, answered);
 		}
