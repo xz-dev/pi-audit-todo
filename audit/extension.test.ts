@@ -206,19 +206,19 @@ function harness(enabled = true, liveRuntime?: () => Promise<PrivateRuntime>) {
 			const tasks = [...replayAudit(branch).items.values()].map(({ task }) => task);
 			replaceState(sid, { tasks, nextId: Math.max(0, ...tasks.map(({ id }) => id)) + 1 });
 		},
-		async loop(text = "Work report") {
+		async loop(text = "Work report", stopReason: "stop" | "aborted" | "error" = "stop") {
 			const entry = {
 				...nextEntry(),
 				type: "message",
 				message: {
 					role: "assistant",
 					content: [{ type: "text", text }],
-					stopReason: "stop",
+					stopReason,
 					timestamp: 0,
 				},
 			} as SessionMessageEntry;
 			branch.push(entry);
-			await turnEnd(entry.id);
+			await emit("turn_end", { messageEntryId: entry.id, outcome: stopReason === "stop" ? "completed" : stopReason });
 			return entry.id;
 		},
 		async command(name: string, args = "") {
@@ -729,12 +729,111 @@ it("keeps the manual check from aging a loop-zero item until its 31st tool-only 
 	}
 });
 
-it("checks a fresh attachment without a call, resumes at 467 once and next collects at 480", async () => {
+it("does not review an empty board after the first completed startup loop", async () => {
 	const h = harness();
 	try {
 		await h.start();
-		expect(h.run).not.toHaveBeenCalled();
+		await h.loop();
+		await flush();
+		expect(h.requests()).toEqual([]);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+	} finally {
+		await h.close();
+	}
+});
+
+it("waits for the first newly completed owner loop before checking overdue startup work", async () => {
+	const h = harness();
+	try {
+		await h.human("Keep the board accurate.");
+		h.board([row(1)]);
+		h.seedLoops(31);
+		h.respond(() => ({ items: [keep(1)] }));
+		await h.emit("session_start");
+		await flush();
+		expect(h.requests()).toEqual([]);
+
+		await h.human("Continue working.");
+		await h.startWork();
+		await h.loop("", "aborted");
+		await h.emit("agent_settled", { aborted: true });
+		await h.loop("", "error");
+		const tool = h.openTool();
+		await h.turnEnd(tool);
+		await flush();
+		expect(h.requests()).toEqual([]);
+
+		h.closeTool(tool);
+		await h.turnEnd(tool);
+		await flush();
+		expect(replayAudit(h.branch).loops).toBe(32);
+		expect(h.requests()).toEqual([[1]]);
+		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
+	} finally {
+		await h.close();
+	}
+});
+
+it.each([
+	[467, 480],
+	[479, 510],
+])("resumes at %i with one first-loop check and next collects at %i", async (resumeAt, nextAt) => {
+	const h = harness();
+	try {
+		await h.human("Keep the board accurate.");
+		h.board([row(1)]);
+		h.seedLoops(resumeAt - 29);
+		h.board([row(1), row(2)]);
+		h.seedLoops(29);
+		h.respond((opts) => ({ items: requested(opts).map((id) => keep(id)) }));
+		await h.emit("session_start");
+		await flush();
+		expect(h.requests()).toEqual([]);
+
+		await h.loops(1);
+		await flush();
+		expect(replayAudit(h.branch).loops).toBe(resumeAt + 1);
+		expect(h.requests()).toEqual([[1]]);
+		await h.loops(nextAt - resumeAt - 2);
+		expect(h.requests()).toEqual([[1]]);
+		await h.loops(1);
+		await flush();
+		expect(replayAudit(h.branch).loops).toBe(nextAt);
+		expect(h.requests()).toEqual([[1], [2]]);
+		expect(h.pi.sendMessage).toHaveBeenCalledTimes(2);
+	} finally {
+		await h.close();
+	}
+});
+
+it("does not repeat an unchanged unverified question on a second attachment", async () => {
+	const h = harness();
+	try {
+		await h.human("Keep the board accurate.");
+		h.board([row(1)]);
+		h.seedLoops(31);
+		h.respond(() => ({ items: [unverified(1, "No new evidence")] }));
+		await h.emit("session_start");
+		await h.loops(1);
+		await flush();
+		expect(h.requests()).toEqual([[1]]);
+		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
+
+		await h.emit("session_shutdown");
+		await h.emit("session_start");
+		await h.loops(1);
+		await flush();
+		expect(h.requests()).toEqual([[1]]);
+		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
+	} finally {
+		await h.close();
+	}
+});
+
+it("checks immediately on explicit branch navigation and keeps the next checkpoint at 480", async () => {
+	const h = harness();
+	try {
+		await h.start();
 		h.board([row(1)]);
 		h.seedLoops(438);
 		h.board([row(1), row(2)]);
@@ -1508,7 +1607,7 @@ it("collects 18/19/20 activations together and resumes only the unverified part 
 	}
 });
 
-it("replays outstanding concurrency demand after shutdown while the prefix was blocked", async () => {
+it("replays outstanding concurrency demand on the first completed loop after reattachment", async () => {
 	const h = harness();
 	try {
 		await h.start();
@@ -1524,6 +1623,9 @@ it("replays outstanding concurrency demand after shutdown while the prefix was b
 		h.select([...h.branch]);
 		h.respond(() => ({ items: [keep(1), keep(2)] }));
 		await h.emit("session_start");
+		await flush();
+		expect(h.requests()).toEqual([]);
+		await h.loops(1);
 		await flush();
 		expect(h.requests()).toEqual([[1, 2]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();

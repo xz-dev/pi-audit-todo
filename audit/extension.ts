@@ -168,6 +168,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	let pending = false;
 	let generation: string;
 	let nextLoop: number;
+	let startupAfterLoop: number | undefined;
 	let deadlineAt: number | undefined;
 	let localDelay: Baseline | undefined;
 	const retired = () => root !== token || !ctx;
@@ -660,18 +661,19 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		arm(h, workMs);
 	}
 
-	function reset(branch: ExtensionContext) {
+	function reset(branch: ExtensionContext, attaching: boolean) {
 		revoke();
 		ctx = branch;
 		localDelay = undefined;
 		const h = history();
 		generation = h.generation;
 		nextLoop = nextCheckpoint(h.loops);
+		if (attaching || startupAfterLoop !== undefined) startupAfterLoop = h.loops;
 		clock = new WorkClock(h.workMs, options.now);
 		lastPersisted = h.workMs;
 		clock.setBusy(activity.busy);
 		if (!h.settled && h.items.size) pi.appendEntry(SETTLED_ENTRY, { generation: h.generation, ids: activeIds(h) });
-		opportunity(true);
+		opportunity(!attaching);
 	}
 
 	function observe(from: ExtensionContext) {
@@ -688,7 +690,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		participants.add(token);
 		if (!root && !activity.isClient) {
 			root = token;
-			reset(from);
+			reset(from, true);
 			stopActivity = activity.subscribe((busy) => {
 				clock.setBusy(busy);
 				if (!busy) checkpoint();
@@ -753,11 +755,13 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		}
 		const reached = h.loops >= nextLoop;
 		if (reached) nextLoop = nextCheckpoint(h.loops);
-		opportunity(reached && h.loops % CHECK_INTERVAL === 0);
+		const startup = event.outcome === "completed" && startupAfterLoop !== undefined && h.loops > startupAfterLoop;
+		if (startup) startupAfterLoop = undefined;
+		opportunity(startup || (reached && h.loops % CHECK_INTERVAL === 0));
 		observe(from);
 	});
 	pi.on("session_tree", (_event, from) => {
-		if (!retired() && sid(from) === sid(ctx!)) reset(from);
+		if (!retired() && sid(from) === sid(ctx!)) reset(from, false);
 	});
 	pi.on("session_compact", (_event, from) => {
 		if (!retired() && sid(from) === sid(ctx!)) {
@@ -774,6 +778,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			checkpoint();
 			root = undefined;
 			ctx = undefined;
+			startupAfterLoop = undefined;
 			revoke();
 			stopActivity?.();
 			stopActivity = undefined;
