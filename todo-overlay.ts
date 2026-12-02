@@ -15,7 +15,7 @@
 
 import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { type TUI, truncateToWidth } from "@earendil-works/pi-tui";
+import { type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { COLLAPSE_KEY_OFF, getMaxWidgetLines, resolveCollapseKey } from "./config.ts";
 import { t } from "./state/i18n-bridge.ts";
 import {
@@ -91,13 +91,20 @@ export class TodoOverlay {
 				WIDGET_KEY,
 				(tui, factoryTheme) => {
 					this.tui = tui;
+					let headingWidth = 0;
+					let hintWidth = 0;
 					return {
-						render: (width: number) => this.renderWidget(this.uiCtx?.theme ?? factoryTheme, width),
+						render: (width: number) => {
+							const lines = this.renderWidget(this.uiCtx?.theme ?? factoryTheme, width);
+							headingWidth = visibleWidth(lines[HEADING_ROW] ?? "");
+							hintWidth = this.collapsed ? visibleWidth(lines[EXPAND_HINT_ROW] ?? "") : 0;
+							return lines;
+						},
 						invalidate: () => {
 							// No rendered strings are cached. Pi invalidates on theme changes;
 							// the next render reads uiCtx.theme.
 						},
-						handleMouse: (event: TuiMouseEvent) => this.handleToggleClick(event),
+						handleMouse: (event: TuiMouseEvent) => this.handleToggleClick(event, headingWidth, hintWidth),
 					};
 				},
 				{ placement: "aboveEditor" },
@@ -109,10 +116,12 @@ export class TodoOverlay {
 	}
 
 	/** Keep task rows non-interactive; row 1 only toggles while it shows the collapsed hint. */
-	private handleToggleClick(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+	private handleToggleClick(event: TuiMouseEvent, headingWidth: number, hintWidth: number): TuiMouseEventResult | undefined {
 		if (event.type !== "click" || event.button !== "left") return undefined;
 		if (event.shift || event.alt || event.ctrl) return undefined;
 		if (event.y !== HEADING_ROW && !(this.collapsed && event.y === EXPAND_HINT_ROW)) return undefined;
+		const width = event.y === HEADING_ROW ? headingWidth : hintWidth;
+		if (event.x < 0 || event.x >= width) return undefined;
 		this.toggleCollapse();
 		return { handled: true };
 	}

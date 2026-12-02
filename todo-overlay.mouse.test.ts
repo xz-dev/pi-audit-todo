@@ -1,9 +1,10 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import type { TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, type TUI, type TuiMouseEvent, visibleWidth } from "@earendil-works/pi-tui";
 import { createMockCtx, createMockPi, createMockUI } from "@juicesharp/rpiv-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as i18n from "./state/i18n-bridge.ts";
 import { __resetState, registerTodoTool, setActiveRenderSession, type TaskAction } from "./todo.ts";
 import { TodoOverlay } from "./todo-overlay.ts";
 
@@ -42,7 +43,7 @@ function headingClick(overrides: Partial<TuiMouseEvent> = {}): TuiMouseEvent {
 	};
 }
 
-async function setup(actions: Array<{ action: TaskAction; [k: string]: unknown }>) {
+async function setup(actions: Array<{ action: TaskAction; [k: string]: unknown }>, theme = identityTheme) {
 	__resetState();
 	setActiveRenderSession("test-session");
 	const { pi, captured } = createMockPi();
@@ -65,8 +66,9 @@ async function setup(actions: Array<{ action: TaskAction; [k: string]: unknown }
 		invalidate: () => void;
 		handleMouse?: (event: TuiMouseEvent) => { handled?: boolean } | undefined;
 	};
-	const tui: { mode?: TUI["mode"]; requestRender: () => void } = { requestRender: vi.fn() };
-	const widget = factory(tui, identityTheme);
+	const tui: { mode?: TUI["mode"]; requestRender: () => void } = { mode: "fullscreen", requestRender: vi.fn() };
+	const widget = factory(tui, theme);
+	widget.render(120);
 	return { widget, tui, overlay };
 }
 
@@ -90,26 +92,36 @@ afterEach(() => {
 });
 
 describe("TodoOverlay — header click toggles the panel", () => {
-	it("collapses on an unmodified left click on the heading row", async () => {
-		const { widget } = await setup(twoTasks);
-		expect(isCollapsed(widget)).toBe(false);
-		const result = widget.handleMouse?.(headingClick());
-		expect(isCollapsed(widget)).toBe(true);
-		expect(result?.handled).toBe(true);
+	it.each(["open", "collapsed"] as const)("only toggles from the displayed heading when %s", async (state) => {
+		const { widget, overlay } = await setup(twoTasks);
+		const collapsed = state === "collapsed";
+		if (collapsed) overlay.toggleCollapse();
+		const firstBlank = visibleWidth(widget.render(120)[0]);
+		expect(widget.handleMouse?.(headingClick({ x: firstBlank }))).toBeUndefined();
+		expect(isCollapsed(widget)).toBe(collapsed);
+		expect(widget.handleMouse?.(headingClick({ x: firstBlank - 1 }))).toEqual({ handled: true });
+		expect(isCollapsed(widget)).toBe(!collapsed);
 	});
 
-	it("expands again on the next heading click", async () => {
-		const { widget } = await setup(twoTasks);
-		widget.handleMouse?.(headingClick());
+	it("uses the displayed columns after truncating a styled wide-character heading", async () => {
+		vi.spyOn(i18n, "t").mockImplementation((key, fallback) => key === "overlay.heading" ? "待辦事項" : fallback);
+		const theme = { ...identityTheme, fg: (_c: string, text: string) => `\x1b[36m${text}\x1b[39m` };
+		const { widget } = await setup(twoTasks, theme);
+		const width = 6;
+		// The next wide glyph won't fit before the ellipsis, leaving column 5 blank.
+		expect(stripTerminalSequences(widget.render(width)[0])).toBe("● 待…");
+		expect(widget.handleMouse?.(headingClick({ width, x: 5 }))).toBeUndefined();
+		expect(widget.handleMouse?.(headingClick({ width, x: 4 }))).toEqual({ handled: true });
 		expect(isCollapsed(widget)).toBe(true);
-		widget.handleMouse?.(headingClick());
-		expect(isCollapsed(widget)).toBe(false);
 	});
 
-	it("expands once from the hint row and leaves the revealed task row alone", async () => {
+	it("expands once from the displayed hint and leaves the revealed task row alone", async () => {
 		const { widget, overlay } = await setup(twoTasks);
 		overlay.toggleCollapse();
-		const hint = headingClick({ x: 119, y: 1 });
+		const firstBlank = visibleWidth(widget.render(120)[1]);
+		expect(widget.handleMouse?.(headingClick({ x: firstBlank, y: 1 }))).toBeUndefined();
+		expect(isCollapsed(widget)).toBe(true);
+		const hint = headingClick({ x: firstBlank - 1, y: 1 });
 		expect(widget.handleMouse?.(hint)).toEqual({ handled: true });
 		expect(isCollapsed(widget)).toBe(false);
 		expect(widget.handleMouse?.(hint)).toBeUndefined();
@@ -119,6 +131,7 @@ describe("TodoOverlay — header click toggles the panel", () => {
 	it("leaves the collapsed spacer and other input on the hint unhandled", async () => {
 		const { widget, overlay } = await setup(twoTasks);
 		overlay.toggleCollapse();
+		widget.render(120);
 		for (const event of [
 			headingClick({ y: 2 }),
 			headingClick({ y: 1, shift: true }),
@@ -168,12 +181,12 @@ describe("TodoOverlay — header click toggles the panel", () => {
 	it("can expand from the hint even when the keyboard shortcut is off", async () => {
 		writeConfigFile(JSON.stringify({ collapseKey: "off" }));
 		const { widget, tui } = await setup(twoTasks);
-		tui.mode = "fullscreen";
 		widget.handleMouse?.(headingClick());
-		expect(widget.render(200)[1]).toBe("└─ Click to expand");
+		expect(widget.render(120)[1]).toBe("└─ Click to expand");
 		tui.mode = "regular";
-		expect(widget.render(200)[1]).toBe("└─ collapsed");
+		expect(widget.render(120)[1]).toBe("└─ collapsed");
 		tui.mode = "fullscreen";
+		widget.render(120);
 		widget.handleMouse?.(headingClick({ y: 1 }));
 		expect(isCollapsed(widget)).toBe(false);
 	});
@@ -181,6 +194,7 @@ describe("TodoOverlay — header click toggles the panel", () => {
 	it("advertises the configured shortcut and only offers a click in fullscreen", async () => {
 		writeConfigFile(JSON.stringify({ collapseKey: "alt+o" }));
 		const { widget, overlay, tui } = await setup(twoTasks);
+		tui.mode = undefined;
 		overlay.toggleCollapse();
 		expect(widget.render(200)[1]).toBe("└─ alt+o to expand");
 		tui.mode = "fullscreen";
