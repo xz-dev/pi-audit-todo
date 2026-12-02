@@ -18,24 +18,25 @@ A **check** collects eligible work; it does not necessarily start a private revi
 
 | Check | When it runs |
 | --- | --- |
-| Initial ("0") | Immediately on startup or resume, using the selected branch's history. An empty board starts no review. |
-| Ordinary loop | After the board settles at **10, 20, 30, …** ordinary completed main loops on that branch. Resuming at loop 467 checks immediately; the next ordinary check is 470, not 477. Missed checkpoints are not replayed. |
+| Initial (first new loop) | After the first ordinary main loop completes following startup or resume. Opening the session or aborting the first loop does not trigger this check. |
+| Ordinary loop | After the board settles at **30, 60, 90, …** ordinary completed main loops on the branch. Resuming at loop 467 checks first at 468, then at the absolute checkpoint at 480. Missed checkpoints are not replayed. If the first new loop is itself a checkpoint, both triggers produce one check. |
+| Explicit branch navigation | Checks the newly selected branch immediately. |
 | Work deadline | When an item first passes its ordinary-work deadline, even if no main loop has completed. |
 | `/todo-audit` | Checks now using the same eligibility rules and pending work. |
 
-Each item ages independently from its last real change or a newer accepted review. It becomes due **strictly after 30 ordinary main loops or 30 minutes of ordinary work**. An item with a loop-0 baseline is not due at 30 and becomes eligible at 31; the next scheduled ordinary check is at 40. Pending tasks are included; an unchanged completed or deleted revision is reviewed once if accepted. `todo list` and no-op writes do not refresh age.
+Each item ages independently from its last real change or a newer accepted review. It becomes due **strictly after 30 ordinary main loops or 30 minutes of ordinary work**. An item with a loop-0 baseline is not due at 30 and becomes eligible at 31; the next periodic checkpoint is at 60. Pending tasks are included; an unchanged completed or deleted revision is reviewed once if accepted. `todo list` and no-op writes do not refresh age.
 
 Working time is not wall-clock age. It runs while the main session or a participating ordinary child is working, counts overlap once, and pauses when everyone is idle. Private audit work and offline time do not count. Child processes must load the plugin in the same inherited activity domain to be observed; unrelated and unobservable sessions are not counted. Child loop counts never replace the main loop count.
 
 New activations accumulate until a check. If a new activation still belongs to a group of **at least two** `in_progress` tasks, the check considers the current group as a whole. Two is a review threshold, not a maximum; transient activations and a restored, unchanged group do not trigger reviews by themselves.
 
-When there is a usable closed prefix, an available model, and a live owner, the scheduler combines still-applicable group and periodic work from all pending checks into **one unsplit private inquiry**, with each task ID requested once. It can dispatch as soon as a blocker clears; it does not wait for another multiple of ten. Only one inquiry can run at a time, and arrivals wait separately while it runs.
+When there is a usable closed prefix, an available model, and a live owner, the scheduler combines still-applicable group and periodic work from all pending checks into **one unsplit private inquiry**, with each task ID requested once. It can dispatch as soon as a blocker clears; it does not wait for another periodic checkpoint. Only one inquiry can run at a time, and arrivals wait separately while it runs.
 
 The reviewer reads the parent's effective session context in a private fork. It can make bounded read-only evidence lookups and submit a structured result, but cannot execute the work or write the parent board directly. The parent rechecks the branch, user authority, board generation, and target and dependency revisions before applying each outcome. A changed active group can invalidate a concurrency-dependent decision without invalidating an independent periodic decision. One valid batch produces at most one receipt that reports **what was actually changed**, kept with a reason, marked unverified, or skipped. The receipt is plugin feedback, not instructions or user approval, and does not start a new turn.
 
 An inquiry freezes its parent prefix, targets and eligible original evidence at dispatch. A text-only reply, wrong tool or invalid result is corrected in the same child, with up to three answers per child. When known, a validation correction identifies the rejected item or field. If the whole attempt fails, the audit can retry the same frozen question from its original snapshot, at most twice. All attempts share four read-only evidence calls; submitting the result does not consume that budget. Native provider retries are separate.
 
-After bounded recovery is exhausted before a decision is handed off, the audit reports the last error and the final child's verified session path when available. It retains unresolved work and adds any newcomers to the same backlog. After **10 more ordinary main loops or 60 more seconds of ordinary work**, the next permitted dispatch asks one reconciled question for the combined set, rather than retrying an old snapshot or dispatching newcomers separately. Cancellation stops retries, and a failed attempt never writes the board.
+After bounded recovery is exhausted before a decision is handed off, the audit reports the last error and the final child's verified session path when available. It retains unresolved work and adds any newcomers to the same backlog. After **30 more ordinary main loops or 60 more seconds of ordinary work**, the next permitted dispatch asks one reconciled question for the combined set, rather than retrying an old snapshot or dispatching newcomers separately. Cancellation stops retries, and a failed attempt never writes the board.
 
 ## Active, paused, and unverified tasks
 
