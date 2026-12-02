@@ -123,6 +123,8 @@ describe("TodoOverlay — header click toggles the panel", () => {
 		expect(isCollapsed(widget)).toBe(true);
 		const hint = headingClick({ x: firstBlank - 1, y: 1 });
 		expect(widget.handleMouse?.(hint)).toEqual({ handled: true });
+		// A repeat click with no intervening render must stay unhandled.
+		expect(widget.handleMouse?.(hint)).toBeUndefined();
 		expect(isCollapsed(widget)).toBe(false);
 		expect(widget.handleMouse?.(hint)).toBeUndefined();
 		expect(isCollapsed(widget)).toBe(false);
