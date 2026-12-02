@@ -100,10 +100,12 @@ by id.
 ## Collapsing
 
 Press `ctrl+shift+t` to collapse the panel to the heading plus an expand hint,
-and again to expand it. In Pi fullscreen mode, a plain left click on the
-heading also toggles the panel. While collapsed, a click on the hint row
-expands it too. The fullscreen hint shows both the mouse action and any
-configured shortcut, for example `└─ Click to expand or press ctrl+shift+t`.
+and again to expand it. In Pi fullscreen mode, a plain left click within the
+visible heading also toggles the panel. While collapsed, a click within the
+visible hint expands it. The empty space to the right of either does not
+toggle the panel or consume the click. The fullscreen hint shows both the
+mouse action and any configured shortcut, for example
+`└─ Click to expand or press ctrl+shift+t`.
 
 Rebind or disable the shortcut with the `collapseKey` option; see
 [configuration.md](./configuration.md#collapsekey). With `collapseKey: "off"`,
