@@ -1,11 +1,12 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxProvider } from "@earendil-works/pi-ai";
-import type { ExtensionUIContext, SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import { createAssistantMessageEventStream, fauxProvider, getCurrentTools } from "@earendil-works/pi-ai";
+import { ModelRuntime, SessionManager, type ExtensionUIContext, type SessionEntry, type SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { createMockCtx, createMockPi } from "@juicesharp/rpiv-test-utils";
 import {
+	createPrivateRuntime,
 	type PrivateChildSession,
 	type PrivateInquiryInput,
 	type PrivateRuntime,
@@ -274,6 +275,64 @@ it.each([
 		expect(prompts[1]).not.toContain("PRIVATE");
 	} finally {
 		await h.close();
+	}
+});
+
+it("finalizes the four-call evidence batch through the installed Pi runtime without applying an invalid result", async () => {
+	const cwd = await mkdtemp(join(process.platform === "win32" ? tmpdir() : "/var/tmp", "todo-finalization-"));
+	const parent = SessionManager.create(cwd, join(cwd, "sessions"));
+	parent.appendMessage({ role: "system", content: "Follow the audit's instructions.", timestamp: 1 });
+	parent.appendMessage({ role: "user", content: "Keep the board accurate.", timestamp: 2 });
+	const models = await ModelRuntime.create({ modelsPath: null });
+	const runtime = await createPrivateRuntime();
+	const fork = vi.fn<PrivateRuntime["fork"]>((input) => runtime.fork({ ...input,
+		parent, parentProviderRegistry: models, cwd, anchorId: parent.getLeafId() ?? undefined,
+		model: "todo-fixture/local",
+	}));
+	const h = harness(true, async () => ({ fork, dispose: () => runtime.dispose() }));
+	const requests: Array<{ tools: string[]; text: string; status: string | undefined }> = [];
+	const read = (id: number, path: string) => ({ type: "toolCall" as const, id: `read-${id}`, name: "read", arguments: { path } });
+	models.registerProvider("todo-fixture", {
+		baseUrl: "http://127.0.0.1:1", apiKey: "local", api: "openai-completions",
+		models: [{ id: "local", name: "Local", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 65_536, maxTokens: 1024 }],
+		streamSimple(model, context) {
+			const text = JSON.stringify(context.messages);
+			requests.push({ text, tools: getCurrentTools(context.messages).map(({ name }) => name), status: h.state().tasks[0]?.status });
+			const marker = text.match(/<private_inquiry_result_file>(.*?)<\/private_inquiry_result_file>/)?.[1];
+			const path = marker === undefined ? undefined : JSON.parse(JSON.parse(`"${marker}"`));
+			const submission = (choice: object) => ({ type: "toolCall" as const, id: `write-${requests.length}`, name: "write", arguments: { path, content: JSON.stringify({ items: [choice] }) } });
+			const content = requests.length === 1 ? [1, 2, 3, 4].map((n) => read(n, `evidence${n}.txt`))
+				: requests.length === 2 ? [read(5, "blocked.txt"), submission({ ...keep(31), kind: "update", patch: { status: "pending" } })]
+				: [submission(keep(31))];
+			const message = { role: "assistant" as const, provider: model.provider, api: model.api, model: model.id, timestamp: Date.now(), stopReason: "toolUse" as const, content,
+				usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() => { stream.push({ type: "start", partial: { ...message, content: [] } }); stream.push({ type: "done", reason: "toolUse", message }); });
+			return stream;
+		},
+	});
+	try {
+		await Promise.all([1, 2, 3, 4].map((n) => writeFile(join(cwd, `evidence${n}.txt`), `todo-evidence-${n}`)));
+		await writeFile(join(cwd, "blocked.txt"), "not-admitted-evidence");
+		await h.start();
+		h.board([row(31, "in_progress")]);
+		await h.loops(31);
+		await h.command("todo-audit");
+		await vi.waitFor(() => expect(h.pi.sendMessage).toHaveBeenCalledOnce(), { timeout: 10_000 });
+		expect(fork).toHaveBeenCalledOnce();
+		expect(requests[0]?.tools).toContain("read");
+		expect(requests).toHaveLength(3);
+		for (const request of requests.slice(1)) {
+			expect(request.tools).toEqual(["write"]);
+			expect(request.text).toContain("write the result now");
+			for (const n of [1, 2, 3, 4]) expect(request.text).toContain(`todo-evidence-${n}`);
+			expect(request.text).not.toContain("not-admitted-evidence");
+			expect(request.status).toBe("in_progress");
+		}
+		expect(h.state().tasks[0]?.status).toBe("in_progress");
+	} finally {
+		await h.close();
+		await rm(cwd, { recursive: true, force: true });
 	}
 });
 

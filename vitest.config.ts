@@ -7,6 +7,8 @@ export default defineConfig({
 		include: ["**/*.test.ts"],
 		exclude: [...configDefaults.exclude, "test-utils/**"],
 		setupFiles: ["./test/setup.ts"],
+		// The installed private runtime ships a TypeScript entry for Pi's loader.
+		server: { deps: { inline: ["pi-extension-utils", "private-inquiry-subagents-runtime"] } },
 		// setup.ts performs dynamic `await import(...)` inside beforeEach
 		// (deliberately — see header comment there). Cold-cache resolution on the
 		// first test of a worker can exceed vitest's default 10s hookTimeout.
