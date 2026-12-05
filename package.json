@@ -93,7 +93,7 @@
 		"@juicesharp/rpiv-workflow": "^2.16.0",
 		"@types/node": "22.20.1",
 		"typescript": "6.0.3",
-		"vitest": "4.1.10"
+		"vitest": "4.1.12"
 	},
 	"engines": {
 		"node": ">=22.19.0"
