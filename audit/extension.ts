@@ -19,7 +19,7 @@ import { commitTodo } from "../todo.ts";
 import { sanitizeTerminalText } from "../tool/sanitize.ts";
 import type { Task } from "../tool/types.ts";
 import { createActivityDomain, WorkClock } from "./activity.ts";
-import { type Choice, evidence, makePrompt, validateChoices } from "./decision.ts";
+import { type AuditDecision, type Choice, evidence, makePrompt, validateAuditDecision } from "./decision.ts";
 import {
 	ACTIVE_THRESHOLD,
 	ANSWER_ENTRY,
@@ -32,9 +32,11 @@ import {
 	collectTargets,
 	DELAY_ENTRY,
 	dependencyRevisions,
+	type EmptyPeriod,
 	type History,
 	nextCheckpoint,
 	type Observation,
+	omissionCheckDue,
 	ordinaryLoop,
 	REVIEW_ENTRY,
 	type Reviewed,
@@ -55,7 +57,7 @@ let root: object | undefined;
 export interface AuditOptions {
 	enabled: boolean;
 	createRuntime?: () => Promise<PrivateRuntime>;
-	run?: typeof runPrivateInquiry<Choice[]>;
+	run?: typeof runPrivateInquiry<AuditDecision>;
 	now?: () => number;
 	activity?: ReturnType<typeof createActivityDomain>;
 }
@@ -66,6 +68,7 @@ interface ClaimedInquiry {
 	concurrent: number[];
 	group: ReturnType<typeof activeGroup>;
 	questions: Map<number, Observation>;
+	emptyPeriod?: EmptyPeriod;
 	refs: ReturnType<typeof evidence>;
 	sourceOrder: Map<string, number>;
 	key: string;
@@ -74,6 +77,10 @@ interface ClaimedInquiry {
 	model: string;
 	ctx: ExtensionContext;
 	abort: AbortController;
+}
+
+function sameEmptyPeriod(period: EmptyPeriod, current: EmptyPeriod | undefined): boolean {
+	return current?.id === period.id && current.loops === period.loops;
 }
 
 function sameIds(a: readonly number[], b: readonly number[]): boolean {
@@ -166,6 +173,8 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	} | undefined;
 	// Only checks open admission. While it is open, replay supplies the accumulating live target set.
 	let pending = false;
+	let pendingOmission: EmptyPeriod | undefined;
+	let lastOmissionLoop: number;
 	let generation: string;
 	let nextLoop: number;
 	let startupAfterLoop: number | undefined;
@@ -273,6 +282,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	function revoke() {
 		disarm();
 		pending = false;
+		pendingOmission = undefined;
 		running?.abort.abort();
 	}
 
@@ -299,7 +309,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		}
 	}
 
-	function settle(job: ClaimedInquiry, decisions: Choice[], answered: Map<number, Observation>) {
+	function settle(job: ClaimedInquiry, decision: AuditDecision, answered: Map<number, Observation>) {
 		const { sourceOrder } = job;
 		const snapshot = history();
 		if (!current(job, snapshot)) return;
@@ -313,7 +323,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		const applied = new Set<number>();
 		const handled = new Set<number>();
 		const observations: Observation[] = [];
-		for (const choice of dependenciesFirst(decisions, job.history)) {
+		for (const choice of dependenciesFirst(decision.items, job.history)) {
 			const before = snapshot.items.get(choice.id);
 			const original = job.history.items.get(choice.id);
 			const staleDep = choiceDependencies(choice, job.history).some(
@@ -423,11 +433,25 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		} catch {
 			lines.push("Review checkpoint unverified; the board changes listed above were applied independently.");
 		}
-		const scope = job.concurrent.length
+		let omissionSources: string | undefined;
+		if (decision.omission && job.emptyPeriod && sameEmptyPeriod(job.emptyPeriod, final.emptyPeriod) && !final.hasOpenLoop) {
+			const branch = job.ctx.sessionManager.getBranch();
+			const anchorIndex = branch.findIndex(({ id }) => id === job.anchor);
+			const signature = JSON.stringify(decision.omission.sources);
+			const alreadySent = branch.some((entry) => entry.type === "custom_message" && entry.customType === RECEIPT &&
+				(entry.details as { omissionSources?: unknown } | undefined)?.omissionSources === signature);
+			// A finding belongs to its frozen evidence. A newer report may have completed that work.
+			if (anchorIndex >= 0 && !evidence(branch.slice(anchorIndex + 1)).size && !alreadySent) {
+				omissionSources = signature;
+				lines.push(`Untracked work — please add a TODO: ${decision.omission.work}`);
+			}
+		}
+		const itemScope = job.concurrent.length
 			? job.periodic.length
 				? "maintenance and parallel work"
 				: "parallel work"
-			: "maintenance";
+			: job.periodic.length ? "maintenance" : "";
+		const scope = [itemScope, omissionSources && "untracked work"].filter(Boolean).join(" and ");
 		if (lines.length)
 			pi.sendMessage(
 				{
@@ -438,7 +462,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 						...lines,
 						"Board bookkeeping only; this does not authorize or request additional work.",
 					].join("\n"),
-					details: { key: job.key },
+					details: { key: job.key, ...(omissionSources && { omissionSources }) },
 				},
 				{ deliverAs: "steer", triggerTurn: false },
 			);
@@ -454,7 +478,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			}),
 		);
 		const freshActiveSource = (id: number, ref: string) => isAfter(sourceOrder, ref, activeCutoffs.get(id));
-		return (options.run ?? runPrivateInquiry<Choice[]>)({
+		return (options.run ?? runPrivateInquiry<AuditDecision>)({
 			runtime: acquireRuntime,
 			wholeAttemptLimit: WHOLE_ATTEMPT_LIMIT,
 			fork: {
@@ -469,8 +493,9 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			signal: job.abort.signal,
 			isCurrent: () => current(job),
 			validate: (value) =>
-				validateChoices(
+				validateAuditDecision(
 					value,
+					!!job.emptyPeriod,
 					job.ids,
 					board,
 					refs,
@@ -492,10 +517,12 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					refs,
 					activeCutoffs,
 					freshActiveSource,
+					!!job.emptyPeriod,
 				),
 			correction: (_error, _resultFile, rejection) => buildInquiryCorrection(rejection, {
 				kind: "file",
-				schemaReminder: "Include an items array with exactly one decision per requested ID. Cite only supplied original record labels.",
+				schemaReminder: "Include an items array with exactly one decision per requested ID. Cite only supplied original record labels." +
+					(job.emptyPeriod ? ' Include "omission": null or {"work":"outstanding step","sources":["original-record-id"]}.' : ""),
 			}),
 			onProgress: (progress) => showProgress(job, progress),
 		});
@@ -528,9 +555,11 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 
 	function claim(h: History, workMs: number, answered?: ReadonlyMap<number, Observation>) {
 		if (!ctx?.model) return;
-		const { periodic, concurrent, group } = collectTargets(h, workMs);
+		const { periodic, concurrent, group } = pending
+			? collectTargets(h, workMs)
+			: { periodic: new Set<number>(), concurrent: new Set<number>(), group: [] };
 		const ids = [...new Set([...periodic, ...concurrent])].sort((a, b) => a - b);
-		if (!ids.length) {
+		if (!ids.length && !pendingOmission) {
 			// A pending check can find newly eligible work once the in-flight loop actually completes.
 			pending = h.hasOpenLoop;
 			return;
@@ -554,6 +583,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				anchored.generation !== h.generation ||
 				anchored.user !== h.user ||
 				anchored.items.size !== h.items.size ||
+				(pendingOmission && !sameEmptyPeriod(pendingOmission, anchored.emptyPeriod)) ||
 				[...h.items].some(([id, item]) => {
 					const frozen = anchored.items.get(id);
 					return frozen?.revision !== item.revision || frozen.activeCutoff !== item.activeCutoff;
@@ -583,7 +613,9 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				questions.set(id, question);
 		}
 		pending = false;
-		if (!questions.size) return;
+		const emptyPeriod = pendingOmission;
+		pendingOmission = undefined;
+		if (!questions.size && !emptyPeriod) return;
 		const selected = [...questions.keys()];
 		const job: ClaimedInquiry = {
 			ids: selected,
@@ -591,6 +623,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			concurrent: selected.filter((id) => concurrent.has(id)),
 			group,
 			questions,
+			emptyPeriod,
 			refs,
 			sourceOrder,
 			key: `${h.generation}:${h.loops}:${selected.map((id) => `${id}:${h.items.get(id)!.revision}`).join(",")}`,
@@ -609,7 +642,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		if (!clock.busy) return;
 		let next = Number.POSITIVE_INFINITY;
 		const delay = localDelay ?? h.delay;
-		if (pending && delay && h.loops - delay.loops < CHECK_INTERVAL && delay.workMs + RETRY_WORK_MS > workMs)
+		if ((pending || pendingOmission) && delay && h.loops - delay.loops < CHECK_INTERVAL && delay.workMs + RETRY_WORK_MS > workMs)
 			next = delay.workMs + RETRY_WORK_MS;
 		for (const item of h.items.values()) {
 			const base = reviewBaseline(h, item);
@@ -649,11 +682,12 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			if (running.history.generation === h.generation && running.history.user === h.user) pending = true;
 			running.abort.abort();
 		}
+		if (pendingOmission && !sameEmptyPeriod(pendingOmission, h.emptyPeriod)) pendingOmission = undefined;
 		const workMs = clock.at();
 		if (check || (deadlineAt !== undefined && workMs >= deadlineAt)) pending = true;
 		const delay = localDelay ?? h.delay;
 		if (
-			pending &&
+			(pending || pendingOmission) &&
 			!running &&
 			(!delay || h.loops - delay.loops >= CHECK_INTERVAL || workMs - delay.workMs >= RETRY_WORK_MS)
 		)
@@ -668,6 +702,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		const h = history();
 		generation = h.generation;
 		nextLoop = nextCheckpoint(h.loops);
+		lastOmissionLoop = h.loops;
 		if (attaching || startupAfterLoop !== undefined) startupAfterLoop = h.loops;
 		clock = new WorkClock(h.workMs, options.now);
 		lastPersisted = h.workMs;
@@ -757,6 +792,12 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		if (reached) nextLoop = nextCheckpoint(h.loops);
 		const startup = event.outcome === "completed" && startupAfterLoop !== undefined && h.loops > startupAfterLoop;
 		if (startup) startupAfterLoop = undefined;
+		const period = h.emptyPeriod;
+		if (event.outcome === "completed" && h.loops > lastOmissionLoop) {
+			if (period && omissionCheckDue(h.loops - period.loops, CHECK_INTERVAL, lastOmissionLoop - period.loops))
+				pendingOmission = period;
+			lastOmissionLoop = h.loops;
+		}
 		opportunity(startup || (reached && h.loops % CHECK_INTERVAL === 0));
 		observe(from);
 	});
@@ -793,7 +834,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	pi.registerCommand("cancel-todo-audit", {
 		description: "Cancel background TODO audits for this session without stopping the agent",
 		handler: async (_args, from) => {
-			if (!owns(from) || disabled() || (!pending && (!running || running.abort.signal.aborted))) return;
+			if (!owns(from) || disabled() || (!pending && !pendingOmission && (!running || running.abort.signal.aborted))) return;
 			revoke();
 			defer(history());
 			opportunity();

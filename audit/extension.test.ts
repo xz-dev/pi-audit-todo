@@ -16,7 +16,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { evictSession, getState, replaceState } from "../state/store.ts";
 import type { Task } from "../tool/types.ts";
 import { createActivityDomain } from "./activity.ts";
-import type { Choice } from "./decision.ts";
+import type { AuditDecision } from "./decision.ts";
 import { installTodoAudit } from "./extension.ts";
 import { ANSWER_ENTRY, activeGroup, DELAY_ENTRY, REVIEW_ENTRY, replayAudit, WORK_LIMIT_MS } from "./history.ts";
 
@@ -32,12 +32,9 @@ const keep = (id: number, sources: string[] = []) => ({
 
 const unverified = (id: number, reason: string) => ({ id, kind: "unverified", reason, sources: [] });
 
-function requested(opts: PrivateInquiryInput<Choice[]>): number[] {
-	return opts
-		.prompt("result.json")
-		.match(/each of these IDs: ([\d, ]+)\./)![1]
-		.split(", ")
-		.map(Number);
+function requested(opts: PrivateInquiryInput<AuditDecision>): number[] {
+	const ids = opts.prompt("result.json").match(/each of these IDs: ([\d, ]+)\./)?.[1];
+	return ids ? ids.split(", ").map(Number) : [];
 }
 
 function deferred<T>() {
@@ -59,14 +56,14 @@ function harness(enabled = true, liveRuntime?: () => Promise<PrivateRuntime>) {
 	let working = false;
 	let workMs = 0;
 	let advanceAfterSample = 0;
-	let answer: (options: PrivateInquiryInput<Choice[]>) => unknown | Promise<unknown> = () => undefined;
+	let answer: (options: PrivateInquiryInput<AuditDecision>) => unknown | Promise<unknown> = () => undefined;
 	const remote = {};
 	const activity = createActivityDomain({});
 	const createRuntime = vi.fn<() => Promise<PrivateRuntime>>(async () => ({
 		fork: vi.fn().mockRejectedValue(new Error("Unexpected native call in scripted-decision test")),
 		dispose: vi.fn(),
 	}));
-	const run = vi.fn(async (opts: PrivateInquiryInput<Choice[]>) => {
+	const run = vi.fn(async (opts: PrivateInquiryInput<AuditDecision>) => {
 		if (liveRuntime) return runPrivateInquiry(opts);
 		opts.prompt("result.json");
 		if (!opts.isCurrent()) return { kind: "cancelled" as const };
@@ -374,12 +371,12 @@ it.each([false, true])("recovers setup and corrects text in one child; receipt f
 	});
 	createRuntime.mockRejectedValueOnce(new Error("transient setup")).mockResolvedValue({ fork, dispose() {} });
 	try {
+		h.seedLoops(28);
 		await h.start();
 		if (failReceipt)
 			vi.mocked(h.pi.sendMessage).mockImplementationOnce(() => {
 				throw new Error("receipt unavailable");
 			});
-		await h.loops(28);
 		h.board([row(1, "in_progress"), row(2)]);
 		await h.loop();
 		h.board([row(1, "in_progress"), row(2, "in_progress")]);
@@ -532,9 +529,9 @@ it.each(["loops", "work time"])("reports final setup failure once and honors bac
 it("writes a private result through the board once, keeps siblings with reasons, and does not wake the agent", async () => {
 	const h = harness();
 	try {
+		h.seedLoops(28);
 		await h.start();
 		await h.startWork();
-		await h.loops(28);
 		const a = row(1, "in_progress");
 		h.board([a, row(2)]);
 		const progress = await h.loop("Task #1 is actively debugging the failing fixture tests.");
@@ -575,8 +572,8 @@ it.each([keep(1), unverified(1, "The parser is underway, but its integration is 
 	async (choice) => {
 		const h = harness();
 		try {
+			h.seedLoops(28);
 			await h.start();
-			await h.loops(28);
 			h.board([row(1, "in_progress"), row(2), row(3)]);
 			await h.loop();
 			h.board([row(1, "in_progress"), row(2, "in_progress"), row(3)]);
@@ -617,8 +614,8 @@ it.each([keep(1), unverified(1, "The parser is underway, but its integration is 
 it("does not renew a dependent item after its prerequisite changes in the same batch", async () => {
 	const h = harness();
 	try {
+		h.seedLoops(28);
 		await h.start();
-		await h.loops(28);
 		h.board([row(1, "in_progress"), { ...row(2), blockedBy: [1] }]);
 		await h.loop();
 		h.respond(() => ({
@@ -796,6 +793,176 @@ it("does not review an empty board after the first completed startup loop", asyn
 		await flush();
 		expect(h.requests()).toEqual([]);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+	} finally {
+		await h.close();
+	}
+});
+
+it("checks the empty board at live loops 10, 25 and 40, not the first loop or item checkpoints", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		h.respond(() => ({ items: [], omission: null }));
+		await h.loops(9);
+		await h.command("todo-audit");
+		await h.loop("Interrupted", "aborted");
+		await h.loop("Provider failed", "error");
+		const open = h.openTool();
+		await h.turnEnd(open);
+		expect(h.requests()).toEqual([]);
+		h.closeTool(open);
+		await h.turnEnd(open);
+		await h.turnEnd(open);
+		await h.loops(14);
+		expect(h.requests()).toEqual([[]]);
+		await h.loops(1);
+		expect(h.requests()).toEqual([[], []]);
+		await h.loops(14);
+		expect(h.requests()).toEqual([[], []]);
+		await h.loops(1);
+		expect(h.requests()).toEqual([[], [], []]);
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+	} finally {
+		await h.close();
+	}
+});
+
+it("skips a nonempty board and cancels an empty-period wait on refill", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		h.board([row(1)]);
+		await h.loops(10);
+		h.board([row(1, "completed")]);
+		await h.loops(9);
+		h.board([row(1, "in_progress")]);
+		await h.loops(1);
+		expect(h.requests()).toEqual([]);
+		h.board([row(1, "completed")]);
+		h.respond(() => ({ items: [], omission: null }));
+		await h.loops(10);
+		expect(h.requests()).toEqual([[]]);
+	} finally {
+		await h.close();
+	}
+});
+
+it("resumes after nine empty loops without resetting or replaying earlier checks", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		await h.loops(9);
+		await h.close();
+		await h.emit("session_start");
+		h.respond(() => ({ items: [], omission: null }));
+		await h.settle();
+		expect(h.requests()).toEqual([]);
+		await h.loops(1);
+		expect(h.requests()).toEqual([[]]);
+		await h.close();
+		await h.emit("session_start");
+		await h.loops(1);
+		expect(h.requests()).toEqual([[]]);
+	} finally {
+		await h.close();
+	}
+});
+
+it("does not run item maintenance early at an omission-only checkpoint", async () => {
+	const h = harness();
+	try {
+		h.board([row(1, "completed")]);
+		await h.start();
+		h.respond((opts) => requested(opts).length ? { items: [keep(1)] } : { items: [], omission: null });
+		await h.loops(59);
+		expect(h.requests()).toEqual([[], [], [], []]);
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+		await h.loops(1);
+		expect(h.requests()).toEqual([[], [], [], [], [1]]);
+		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
+	} finally {
+		await h.close();
+	}
+});
+
+it("combines the live omission question and due terminal revision in one private inquiry", async () => {
+	const h = harness();
+	try {
+		h.board([row(1, "completed")]);
+		h.seedLoops(39);
+		await h.start();
+		const request = await h.human("Fix the parser and verify the CLI.");
+		h.respond(() => ({ items: [keep(1)], omission: { work: "Verify the CLI", sources: [request] } }));
+		await h.loop("The parser fix is done; CLI verification remains.");
+		await flush();
+		expect(h.requests()).toEqual([[1]]);
+		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ content: expect.stringMatching(/#1 kept:.*\n.*Verify the CLI/) }),
+			{ deliverAs: "steer", triggerTurn: false },
+		);
+		expect(h.state().tasks).toEqual([row(1, "completed")]);
+	} finally {
+		await h.close();
+	}
+});
+
+it("reminds the main agent without writing the board and suppresses duplicate evidence after reload", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		const request = await h.human("Fix the parser and verify the CLI.");
+		const report = await h.loop("The parser is fixed. CLI verification is still outstanding.");
+		h.respond(() => ({ items: [], omission: { work: "Verify the CLI", sources: [request, report] } }));
+		vi.mocked(h.pi.sendMessage).mockImplementation((message) => {
+			h.branch.push({ id: "receipt", parentId: h.branch.at(-1)!.id, timestamp: historyStamp, type: "custom_message", ...message });
+		});
+		await h.loops(9);
+		await flush();
+		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ content: expect.stringContaining("Verify the CLI") }),
+			{ deliverAs: "steer", triggerTurn: false },
+		);
+		expect(h.state().tasks).toEqual([]);
+		expect(h.refresh).not.toHaveBeenCalled();
+		await h.close();
+		await h.emit("session_start");
+		await h.loops(15);
+		await flush();
+		expect(h.requests()).toEqual([[], []]);
+		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
+	} finally {
+		await h.close();
+	}
+});
+
+it.each(["refill", "newer completion"])("does not publish an omission after %s", async (stale) => {
+	const h = harness();
+	const answer = deferred<unknown>();
+	try {
+		await h.start();
+		const request = await h.human("Verify the CLI.");
+		h.respond(() => answer.promise);
+		await h.loops(10);
+		expect(h.requests()).toEqual([[]]);
+		if (stale === "refill") {
+			h.board([row(1)]);
+			h.board([row(1, "completed")]);
+		} else await h.loop("CLI verification passed.");
+		answer.resolve({ items: [], omission: { work: "Verify the CLI", sources: [request] } });
+		await flush();
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+	} finally {
+		answer.resolve({ items: [], omission: null });
+		await h.close();
+	}
+});
+
+it("does not run empty-board checks when auditing is disabled", async () => {
+	const h = harness(false);
+	try {
+		await h.start();
+		await h.loops(25);
+		expect(h.requests()).toEqual([]);
 	} finally {
 		await h.close();
 	}
@@ -1482,8 +1649,8 @@ it("re-asks both active items after a same-membership revision edit skips the co
 	const h = harness();
 	const first = deferred<unknown>();
 	try {
+		h.seedLoops(29);
 		await h.start();
-		await h.loops(29);
 		const active = [row(1, "in_progress"), row(2, "in_progress")];
 		h.board(active);
 		h.respond(() => first.promise);
@@ -1630,8 +1797,8 @@ it.each([false, true])(
 it("collects 18/19/20 activations together and resumes only the unverified part of their group", async () => {
 	const h = harness();
 	try {
+		h.seedLoops(17);
 		await h.start();
-		await h.loops(17);
 		const tasks = [18, 19, 20].map((id) => row(id, "in_progress"));
 		h.board(tasks.slice(0, 1));
 		await h.loop("#18 has its own running job.");

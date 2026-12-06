@@ -38,7 +38,12 @@ export interface Observation {
 	after: string | null;
 	frontier: string | null;
 }
+export interface EmptyPeriod {
+	id: string | null;
+	loops: number;
+}
 export interface History extends Baseline {
+	emptyPeriod?: EmptyPeriod;
 	items: Map<number, ItemRevision>;
 	reviews: Map<number, Reviewed>;
 	settled?: { generation: string; ids: readonly number[] };
@@ -99,8 +104,19 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 		covered: new Map(),
 		observations: new Map(),
 		hasOpenLoop: false,
+		emptyPeriod: { id: null, loops: 0 },
 	};
 	const pendingCalls = new Map<string, Set<string>>();
+	let drainInOpenLoop: string | undefined;
+	function observeBoard(id: string, unfinished: boolean) {
+		if (unfinished) {
+			out.emptyPeriod = undefined;
+			drainInOpenLoop = undefined;
+		} else if (!out.emptyPeriod && drainInOpenLoop === undefined) {
+			if (pendingCalls.size) drainInOpenLoop = id;
+			else out.emptyPeriod = { id, loops: out.loops };
+		}
+	}
 	const original = entries.some((entry) => entry.type === "custom" && entry.customType === ANSWER_ENTRY)
 		? evidence(entries)
 		: undefined;
@@ -135,7 +151,13 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 			if (msg.role === "user" && !("source" in msg && msg.source === "extension")) out.user = entry.id;
 		}
 		// Tool blocks may be emitted with stop as well as toolUse. Metadata does not close them.
-		if (!pendingCalls.size) out.closedAnchor = entry.id;
+		if (!pendingCalls.size) {
+			out.closedAnchor = entry.id;
+			if (drainInOpenLoop !== undefined) {
+				out.emptyPeriod = { id: drainInOpenLoop, loops: out.loops };
+				drainInOpenLoop = undefined;
+			}
+		}
 		if (entry.type === "custom") {
 			if (entry.customType === CLOCK_ENTRY && count(entry.data)) out.workMs = Math.max(out.workMs, entry.data);
 			if (entry.customType === SETTLED_ENTRY && entry.data && typeof entry.data === "object") {
@@ -256,6 +278,9 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 				: undefined;
 		if (!isTaskDetails(details) || details.error) continue;
 		if (native) usingNative = true;
+		observeBoard(entry.id, details.action !== "clear" && details.tasks.some(
+			({ status }) => status === "pending" || status === "in_progress",
+		));
 		if (details.action === "clear") {
 			out.generation = entry.id;
 			out.items.clear();
@@ -319,6 +344,11 @@ export function newActivations(prior: readonly number[], current: readonly numbe
 
 export function nextCheckpoint(loops: number): number {
 	return CHECK_INTERVAL * (Math.floor(loops / CHECK_INTERVAL) + 1);
+}
+
+export function omissionCheckDue(emptyLoops: number, interval = CHECK_INTERVAL, previousEmptyLoops = emptyLoops - 1): boolean {
+	const spacing = Math.ceil(interval / 2);
+	return emptyLoops >= 10 && 10 + Math.floor((emptyLoops - 10) / spacing) * spacing > previousEmptyLoops;
 }
 
 export function collectTargets(history: History, workMs: number) {

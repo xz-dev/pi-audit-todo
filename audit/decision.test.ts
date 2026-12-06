@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { validateChoices } from "./decision.ts";
+import { validateAuditDecision, validateChoices } from "./decision.ts";
 
 const board = [31, 39].map((id) => ({ id, subject: `Task ${id}`, status: "pending" as const }));
 const refs = new Map([["e1", { role: "assistant" as const, text: "#31 is waiting for #39." }]]);
@@ -14,6 +14,21 @@ it("tells the retrying reviewer which reference to replace, without accepting it
 		rejection: { kind: "schema", issue: "invalid", item: "#31", field: "sources", reference: "fork-42" },
 	});
 	expect(check(update("e1"), keep(39))).toMatchObject({ valid: true });
+});
+
+it("validates an explicitly requested board-level answer without inventing item authority", () => {
+	const omission = { work: "Run the requested verification", sources: ["e1", "e1"] };
+	const checkOmission = (value: unknown) => validateAuditDecision(value, true, [], [], refs);
+	expect(checkOmission({ items: [], omission: null })).toEqual({ valid: true, value: { items: [], omission: null } });
+	expect(checkOmission({ items: [], omission })).toEqual({ valid: true, value: { items: [], omission: { ...omission, sources: ["e1"] } } });
+	expect(checkOmission({ items: [] })).toMatchObject({ valid: false, rejection: { field: "omission" } });
+	expect(checkOmission({ items: [], omission: { ...omission, sources: ["old-receipt"] } })).toMatchObject({
+		valid: false, rejection: { field: "omission.sources" },
+	});
+	expect(checkOmission({ items: [], omission: { ...omission, patch: { status: "pending" } } })).toMatchObject({ valid: false });
+	expect(validateAuditDecision({ items: [], omission }, false, [], [], refs)).toMatchObject({
+		valid: false, rejection: { issue: "unexpected", field: "omission" },
+	});
 });
 
 it("distinguishes missing, repeated and unexpected task identities", () => {

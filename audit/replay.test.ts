@@ -9,6 +9,7 @@ import {
 	CLOCK_ENTRY,
 	collectTargets,
 	dueItems,
+	omissionCheckDue,
 	REVIEW_ENTRY,
 	replayAudit,
 	SETTLED_ENTRY,
@@ -47,6 +48,43 @@ it("counts each ordinary tool turn only after all its own results close it", () 
 	expect(replayAudit(later)).toMatchObject({ loops: 1, hasOpenLoop: true });
 	const closed = [...later, result("last-result", "second"), result("duplicate-result", "second")];
 	expect(replayAudit(closed)).toMatchObject({ loops: 2, hasOpenLoop: false });
+});
+
+it("replays a new empty period at the closure of the loop draining the board", () => {
+	const snapshot = (id: string, status?: "pending" | "in_progress" | "completed" | "deleted"): SessionEntry => ({
+		id, parentId: null, timestamp: "", type: "custom", customType: "rpiv-todo-state",
+		data: { action: status ? "update" : "clear", tasks: status ? [{ id: 1, subject: "Fix", status }] : [], nextId: 2 },
+	});
+	const turn = (id: string, tool = false): SessionEntry => ({
+		id, parentId: null, timestamp: "", type: "message",
+		message: {
+			role: "assistant", timestamp: 0, stopReason: tool ? "toolUse" : "stop",
+			content: tool ? [{ type: "toolCall", id: "finish", name: "todo", arguments: {} }] : [{ type: "text", text: "Working" }],
+		} as SessionMessageEntry["message"],
+	});
+	const before = Array.from({ length: 41 }, (_, i) => turn(String(i + 1)));
+	expect(replayAudit(before).emptyPeriod).toEqual({ id: null, loops: 0 });
+	const draining = [...before, snapshot("pending", "pending"), turn("42", true), snapshot("drain", "completed")];
+	expect(replayAudit(draining)).toMatchObject({ loops: 41, hasOpenLoop: true });
+	expect(replayAudit(draining).emptyPeriod).toBeUndefined();
+	const closed: SessionEntry[] = [...draining, {
+		id: "result", parentId: null, timestamp: "", type: "message",
+		message: { role: "toolResult", toolCallId: "finish", toolName: "todo", content: [], isError: false, timestamp: 0 },
+	}];
+	expect(replayAudit(closed).emptyPeriod).toEqual({ id: "drain", loops: 42 });
+	const later = [...closed, turn("43"), snapshot("terminal-edit", "deleted"), snapshot("clear")];
+	expect(replayAudit(later).emptyPeriod).toEqual({ id: "drain", loops: 42 });
+	const refilled = [...later, snapshot("refill", "in_progress"), turn("44")];
+	expect(replayAudit(refilled).emptyPeriod).toBeUndefined();
+	expect(replayAudit([...refilled, snapshot("drain-again")]).emptyPeriod).toEqual({ id: "drain-again", loops: 44 });
+});
+
+it("uses a fixed first wait and scales only the repeat spacing with the normal checkpoint", () => {
+	const due = (start: number, interval: number) => Array.from({ length: 71 }, (_, i) => i)
+		.filter((loop) => omissionCheckDue(loop - start, interval));
+	expect(due(0, 30)).toEqual([10, 25, 40, 55, 70]);
+	expect(due(42, 30)).toEqual([52, 67]);
+	expect(due(0, 60)).toEqual([10, 40, 70]);
 });
 
 it("reads nested native commits once and ignores old tool results and unrelated branch receipts", () => {
