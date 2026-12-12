@@ -31,6 +31,12 @@ it("validates an explicitly requested board-level answer without inventing item 
 	});
 });
 
+it("rejects a KEEP when sanitization leaves no reason", () => {
+	expect(check({ ...keep(31), reason: "\u001b[31m \u001b[0m" }, keep(39))).toMatchObject({
+		valid: false, rejection: { item: "#31", field: "reason" },
+	});
+});
+
 it("distinguishes missing, repeated and unexpected task identities", () => {
 	expect(check(keep(31))).toMatchObject({ valid: false, error: expect.stringMatching(/missing.*#39/i), rejection: { kind: "schema", issue: "missing", item: "#39" } });
 	expect(check(keep(31), keep(31))).toMatchObject({ valid: false, error: expect.stringMatching(/repeat.*#31/i) });

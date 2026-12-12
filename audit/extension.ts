@@ -41,13 +41,12 @@ import {
 	REVIEW_ENTRY,
 	type Reviewed,
 	replayAudit,
-	reviewBaseline,
 	SETTLED_ENTRY,
-	WORK_LIMIT_MS,
 } from "./history.ts";
 
 const RECEIPT = "pi-audit-todo";
 const PROGRESS_KEY = "pi-audit-todo:progress";
+const WORK_CHECK_INTERVAL_MS = 10 * 60_000;
 const RETRY_WORK_MS = 60_000;
 const WHOLE_ATTEMPT_LIMIT = 3;
 const domain = createActivityDomain();
@@ -178,7 +177,8 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	let generation: string;
 	let nextLoop: number;
 	let startupAfterLoop: number | undefined;
-	let deadlineAt: number | undefined;
+	let nextWork: number;
+	let foregroundTurn = false;
 	let localDelay: Baseline | undefined;
 	const retired = () => root !== token || !ctx;
 	const history = () => replayAudit(ctx?.sessionManager.getBranch() ?? []);
@@ -276,11 +276,12 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	function disarm() {
 		clearTimeout(deadline);
 		deadline = undefined;
-		deadlineAt = undefined;
 	}
 
 	function revoke() {
 		disarm();
+		// A crossed checkpoint may still be waiting for its timer callback when the turn aborts.
+		nextWork = nextCheckpoint(clock.at(), WORK_CHECK_INTERVAL_MS);
 		pending = false;
 		pendingOmission = undefined;
 		running?.abort.abort();
@@ -318,8 +319,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			job.group.every(([id]) => snapshot.items.get(id)?.revision === job.history.items.get(id)?.revision);
 		const originalBoard = getState(sid(job.ctx));
 		const lines: string[] = [];
-		const accepted = new Set<number>();
-		const activeKeeps = new Set<number>();
+		const accepted = new Map<number, string | undefined>();
 		const applied = new Set<number>();
 		const handled = new Set<number>();
 		const observations: Observation[] = [];
@@ -338,7 +338,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				lines.push(`#${choice.id} skipped: newer board information.`);
 				continue;
 			}
-			const reason = sanitizeTerminalText(choice.reason).replace(/\s+/g, " ");
+			const { reason } = choice;
 			if (choice.kind === "unverified") {
 				const question = job.questions.get(choice.id)!;
 				answered.set(choice.id, question);
@@ -354,12 +354,10 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 						lines.push(`#${choice.id} unverified: newer review already covers this evidence.`);
 						continue;
 					}
-					activeKeeps.add(choice.id);
 				}
-				accepted.add(choice.id);
+				accepted.set(choice.id, reason);
 				handled.add(choice.id);
 				answered.set(choice.id, job.questions.get(choice.id)!);
-				lines.push(`#${choice.id} kept: ${reason}`);
 				continue;
 			}
 			try {
@@ -386,7 +384,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					continue;
 				}
 				applied.add(choice.id);
-				accepted.add(choice.id);
+				accepted.set(choice.id, undefined);
 				lines.push(
 					`#${choice.id} ${changes(
 						before.task,
@@ -400,11 +398,11 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		if (applied.size)
 			void refresh().catch(() => warn("TODO audit updated the board, but its panel could not be refreshed."));
 		const final = history();
-		const reviews: Reviewed[] = [...accepted].flatMap((id) => {
+		const reviews: Reviewed[] = [...accepted].flatMap(([id, keepReason]) => {
 			const item = final.items.get(id);
 			if (!item) return [];
-			const evidenceCutoff = activeKeeps.has(id) ? job.anchor : (item.activeCutoff ?? item.activeSince);
-			return [{ id, revision: item.revision, loops: final.loops, workMs: clock.at(), evidenceCutoff }];
+			const evidenceCutoff = keepReason !== undefined && item.activeSince ? job.anchor : (item.activeCutoff ?? item.activeSince);
+			return [{ id, revision: item.revision, loops: final.loops, workMs: clock.at(), evidenceCutoff, keepReason }];
 		});
 		const remainingGroup = activeGroup(final);
 		const admittedGroup = new Map(job.group);
@@ -640,19 +638,10 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	function arm(h: History, workMs: number) {
 		disarm();
 		if (!clock.busy) return;
-		let next = Number.POSITIVE_INFINITY;
+		let next = nextWork;
 		const delay = localDelay ?? h.delay;
 		if ((pending || pendingOmission) && delay && h.loops - delay.loops < CHECK_INTERVAL && delay.workMs + RETRY_WORK_MS > workMs)
-			next = delay.workMs + RETRY_WORK_MS;
-		for (const item of h.items.values()) {
-			const base = reviewBaseline(h, item);
-			if (!base) continue;
-			const when = base.workMs + WORK_LIMIT_MS + 1;
-			// A crossed deadline is not re-armed, even when the prefix is open or the window was answered.
-			if (when > workMs) next = Math.min(next, when);
-		}
-		if (!Number.isFinite(next)) return;
-		deadlineAt = next;
+			next = Math.min(next, delay.workMs + RETRY_WORK_MS);
 		deadline = setTimeout(
 			() => {
 				if (retired()) return;
@@ -664,7 +653,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		deadline.unref?.();
 	}
 
-	function opportunity(check = false, answered?: ReadonlyMap<number, Observation>) {
+	function opportunity(check: boolean | "explicit" = false, answered?: ReadonlyMap<number, Observation>) {
 		if (retired()) return;
 		if (disabled()) {
 			revoke();
@@ -684,10 +673,15 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		}
 		if (pendingOmission && !sameEmptyPeriod(pendingOmission, h.emptyPeriod)) pendingOmission = undefined;
 		const workMs = clock.at();
-		if (check || (deadlineAt !== undefined && workMs >= deadlineAt)) pending = true;
+		if (workMs >= nextWork) {
+			nextWork = nextCheckpoint(workMs, WORK_CHECK_INTERVAL_MS);
+			pending = true;
+		}
+		if (check) pending = true;
 		const delay = localDelay ?? h.delay;
 		if (
 			(pending || pendingOmission) &&
+			(!foregroundTurn || check === "explicit") &&
 			!running &&
 			(!delay || h.loops - delay.loops >= CHECK_INTERVAL || workMs - delay.workMs >= RETRY_WORK_MS)
 		)
@@ -702,13 +696,15 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		const h = history();
 		generation = h.generation;
 		nextLoop = nextCheckpoint(h.loops);
+		nextWork = nextCheckpoint(h.workMs, WORK_CHECK_INTERVAL_MS);
+		if (attaching) foregroundTurn = false;
 		lastOmissionLoop = h.loops;
 		if (attaching || startupAfterLoop !== undefined) startupAfterLoop = h.loops;
 		clock = new WorkClock(h.workMs, options.now);
 		lastPersisted = h.workMs;
 		clock.setBusy(activity.busy);
 		if (!h.settled && h.items.size) pi.appendEntry(SETTLED_ENTRY, { generation: h.generation, ids: activeIds(h) });
-		opportunity(!attaching);
+		opportunity(attaching ? false : "explicit");
 	}
 
 	function observe(from: ExtensionContext) {
@@ -745,11 +741,16 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	const owns = (from: ExtensionContext) => !retired() && sid(from) === sid(ctx!);
 	pi.on("agent_start", (_event, from) => observe(from));
 	pi.on("turn_start", (_event, from) => {
+		// Generation precedes any open tool record, and observe can synchronously trigger a check.
+		if (owns(from)) foregroundTurn = true;
 		observe(from);
 		if (owns(from)) opportunity();
 	});
 	pi.on("agent_settled", (event, from) => {
-		if (owns(from) && event.aborted) revoke();
+		if (owns(from)) {
+			if (event.aborted) revoke();
+			foregroundTurn = false;
+		}
 		observe(from);
 		if (owns(from) && !event.aborted) opportunity();
 	});
@@ -776,8 +777,14 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			observe(from);
 			return;
 		}
+		// Pi can report the assistant as completed even if its tool was aborted.
+		if (event.outcome === "aborted" || from.signal?.aborted) {
+			revoke();
+			observe(from);
+			return;
+		}
 		const entry = from.sessionManager.getEntry(event.messageEntryId);
-		if (!entry || !ordinaryLoop(entry) || event.outcome === "aborted") {
+		if (!entry || !ordinaryLoop(entry)) {
 			observe(from);
 			return;
 		}
@@ -798,6 +805,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				pendingOmission = period;
 			lastOmissionLoop = h.loops;
 		}
+		if (event.outcome === "completed") foregroundTurn = false;
 		opportunity(startup || (reached && h.loops % CHECK_INTERVAL === 0));
 		observe(from);
 	});
@@ -858,7 +866,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			}
 			if (!retired() && sid(from) === sid(ctx!)) {
 				ctx = from;
-				opportunity(true);
+				opportunity("explicit");
 			}
 		},
 	});

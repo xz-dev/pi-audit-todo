@@ -145,11 +145,14 @@ export function validateChoices(
 		const value = object(raw);
 		if (!value || typeof value.id !== "number" || !Number.isSafeInteger(value.id))
 			return invalid(`items[${index}].id: expected a requested integer ID.`, "items.id");
-		const { id, kind, reason, sources } = value;
+		const { id, kind, reason: rawReason, sources } = value;
 		const taskId = `#${id}`;
 		if (!remaining.delete(id))
 			return invalid(ids.includes(id) ? `items: repeated ${taskId}.` : `items: unexpected ${taskId}.`, undefined, taskId, "unexpected");
-		if (typeof reason !== "string" || !reason.trim() || reason.length > 700)
+		const reason = typeof rawReason === "string" && rawReason.length <= 700
+			? sanitizeTerminalText(rawReason).replace(/\s+/g, " ").trim()
+			: "";
+		if (!reason)
 			return invalid(`${taskId}.reason: expected a nonblank reason of at most 700 characters.`, "reason", taskId);
 		if (!Array.isArray(sources) || sources.length > 8 || !sources.every((ref) => typeof ref === "string"))
 			return invalid(`${taskId}.sources: expected an array of at most eight original record IDs.`, "sources", taskId);
@@ -164,7 +167,7 @@ export function validateChoices(
 			);
 		}
 		const eligible = original.filter((ref) => afterCreation(id, ref));
-		const item = { id, reason: reason.trim(), sources: original };
+		const item = { id, reason, sources: original };
 		if (activeKeep && !original.some((ref) => freshActiveSource(id, ref))) {
 			out.push({ ...item, kind: "unverified", reason: "No fresh original evidence of ongoing work on this item." });
 		} else if (kind === "keep" || kind === "unverified") out.push({ ...item, kind });

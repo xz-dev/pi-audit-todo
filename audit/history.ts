@@ -28,6 +28,7 @@ export interface Reviewed extends Baseline {
 	id: number;
 	revision: string;
 	evidenceCutoff?: string;
+	keepReason?: string;
 }
 export type ActiveGroup = [id: number, activeSince: string][];
 export interface Observation {
@@ -252,6 +253,7 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 					) {
 						out.reviews.set(review.id, {
 							...review,
+							keepReason: typeof review.keepReason === "string" ? review.keepReason : undefined,
 							loops: Math.min(out.loops, review.loops),
 							workMs: Math.min(out.workMs, review.workMs),
 						});
@@ -342,8 +344,8 @@ export function newActivations(prior: readonly number[], current: readonly numbe
 	return current.length >= ACTIVE_THRESHOLD ? current.filter((id) => !prior.includes(id)) : [];
 }
 
-export function nextCheckpoint(loops: number): number {
-	return CHECK_INTERVAL * (Math.floor(loops / CHECK_INTERVAL) + 1);
+export function nextCheckpoint(value: number, interval = CHECK_INTERVAL): number {
+	return interval * (Math.floor(value / interval) + 1);
 }
 
 export function omissionCheckDue(emptyLoops: number, interval = CHECK_INTERVAL, previousEmptyLoops = emptyLoops - 1): boolean {

@@ -1,6 +1,7 @@
 import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import { createActivityDomain } from "./activity.ts";
+import { evidence } from "./decision.ts";
 import {
 	ANSWER_ENTRY,
 	activeEvidenceAfter,
@@ -145,8 +146,8 @@ it("keeps active cutoffs branch-local across edits and resets them only on a new
 			nextId: 2,
 			tasks: action === "clear" ? [] : [{ id: 1, subject: "Build", status, description }],
 		});
-	const review = (id: string, revision: string, evidenceCutoff?: string) =>
-		entry(id, REVIEW_ENTRY, [{ id: 1, revision, loops: 0, workMs: 0, evidenceCutoff }]);
+	const review = (id: string, revision: string, evidenceCutoff?: string, keepReason?: unknown) =>
+		entry(id, REVIEW_ENTRY, [{ id: 1, revision, loops: 0, workMs: 0, evidenceCutoff, keepReason }]);
 	const pending = state("create", "pending");
 	const active = state("active", "in_progress");
 	const legacy = review("legacy", "active");
@@ -162,6 +163,14 @@ it("keeps active cutoffs branch-local across edits and resets them only on a new
 	expect(cutoff(initial)).toBe("legacy");
 	const branch = [...initial, anchor, fresh];
 	expect(cutoff(branch)).toBe("anchor");
+	const reason = "Build still running";
+	const withReason = [...initial, anchor, review("new", "edited", "anchor", reason)];
+	expect(cutoff(withReason)).toBe("anchor");
+	expect(replayAudit(withReason).reviews.get(1)).toEqual({ ...replayAudit(branch).reviews.get(1), keepReason: reason });
+	expect(evidence(withReason).size).toBe(0);
+	const malformed = [...initial, anchor, review("new", "edited", "anchor", 42)];
+	expect(replayAudit(malformed).reviews).toEqual(replayAudit(branch).reviews);
+	expect(cutoff([...initial, anchor, review("wrong", "other-revision", "anchor", reason)])).toBe("legacy");
 	expect(cutoff([...initial, fresh])).toBeUndefined(); // A discarded anchor is not usable.
 	expect(cutoff([...initial, anchor, review("other", "other-revision", "anchor")])).toBe("legacy");
 	expect(cutoff([...branch, state("wait", "pending"), state("resume", "in_progress")])).toBe("resume");
