@@ -39,11 +39,21 @@ During model generation or tool execution, automatic checks accumulate work. The
 
 With a usable closed prefix, an available model and a live owner, the scheduler combines outstanding group and periodic work into **one unsplit private inquiry**, once per ID, plus an omission question if due. It does not replay missed checkpoints. Only one inquiry can run at a time; later arrivals join the next permitted batch.
 
-The reviewer reads the parent's effective session context in a private fork. It can make bounded read-only evidence lookups and submit a structured result, but cannot execute the work or write the parent board directly. The parent rechecks the branch, user authority, board generation, and target and dependency revisions before applying each outcome. A changed active group can invalidate a concurrency-dependent decision without invalidating an independent periodic decision. **Accepted KEEP reasons stay in the branch's internal review records.** A successful all-KEEP review sends no message to the main agent or the display. A mixed batch sends at most one message reporting actual changes, unverified outcomes, skips, failures or missing work to track. These rules also apply to manual reviews. A receipt is not user approval and does not start a new turn.
+The reviewer reads the parent's effective session context in a private fork. It can make bounded read-only evidence lookups and submit a structured result, but cannot execute the work or write the parent board directly. The parent rechecks the branch, user authority, board generation, and target and dependency revisions before applying each outcome. A changed active group can invalidate a concurrency-dependent decision without invalidating an independent periodic decision.
 
 An inquiry freezes its parent prefix, targets and eligible original evidence at dispatch. A text-only reply, wrong tool or invalid result is corrected in the same child, with up to three answers per child. When known, a validation correction identifies the rejected item or field. If the whole attempt fails, the audit can retry the same frozen question from its original snapshot, at most twice. All attempts share four read-only evidence calls; submitting the result does not consume that budget. Native provider retries are separate.
 
 After bounded recovery is exhausted before a decision is handed off, the audit reports the last error and the final child's verified session path when available. It retains unresolved work and adds any newcomers to the same backlog. After **30 more ordinary main loops or 60 more seconds of ordinary work**, the next permitted dispatch asks one reconciled question for the combined set, rather than retrying an old snapshot or dispatching newcomers separately. Cancellation stops retries, and a failed attempt never writes the board.
+
+## Who sees audit results?
+
+Automatic reviews and `/todo-audit` use the same rules:
+
+- **TUI only:** One transient notice groups stale results, evidence already covered by a newer review, and rejected or ineffective operations that changed nothing. A failed review checkpoint makes it a warning. If the TUI is unavailable, these details still stay out of model context.
+- **Main agent and operator:** At most one visible receipt reports actual board changes, missing evidence, work that needs splitting, uncertain writes or missing TODOs. It does not start a turn or authorize work.
+- **Internal only:** Accepted KEEP reasons stay in the branch's review records. A successful all-KEEP review without a missing TODO stays silent.
+
+For example, if the board changed during review and the audit skips #18 and #21, only the TUI shows why. If the same review also moves #9 to `pending`, the agent receives only #9's change and its reason.
 
 ## Active, paused, and unverified tasks
 
