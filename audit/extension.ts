@@ -194,9 +194,9 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		}
 	};
 	const disabled = () => options.enabled === false || process.env.PI_AUDIT_TODO_DISABLE === "1";
-	const warn = (message: string) => {
+	const notify = (message: string, level: "info" | "warning") => {
 		try {
-			ctx?.ui.notify(message, "warning");
+			ctx?.ui.notify(message, level);
 		} catch {
 			// A notification failure cannot change board or retry authority.
 		}
@@ -318,6 +318,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			JSON.stringify(job.group) === JSON.stringify(activeGroup(snapshot)) &&
 			job.group.every(([id]) => snapshot.items.get(id)?.revision === job.history.items.get(id)?.revision);
 		const originalBoard = getState(sid(job.ctx));
+		const notices: string[] = [];
 		const lines: string[] = [];
 		const accepted = new Map<number, string | undefined>();
 		const applied = new Set<number>();
@@ -335,7 +336,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				before.revision !== original?.revision ||
 				staleDep
 			) {
-				lines.push(`#${choice.id} skipped: newer board information.`);
+				notices.push(`#${choice.id} skipped: newer board information.`);
 				continue;
 			}
 			const { reason } = choice;
@@ -351,7 +352,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					// Compare against the live cutoff within this fork's frozen prefix.
 					const cutoff = activeEvidenceAfter(before, sourceOrder);
 					if (!choice.sources.some((ref) => isAfter(sourceOrder, ref, cutoff))) {
-						lines.push(`#${choice.id} unverified: newer review already covers this evidence.`);
+						notices.push(`#${choice.id} unverified: newer review already covers this evidence.`);
 						continue;
 					}
 				}
@@ -380,7 +381,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					answered.set(choice.id, job.questions.get(choice.id)!);
 				}
 				if (!passed || passed.op.kind === "error" || (passed.op.kind === "update" && !passed.op.changed)) {
-					lines.push(`#${choice.id} not changed: board rejected the proposed operation or it had no effect.`);
+					notices.push(`#${choice.id} not changed: board rejected the proposed operation or it had no effect.`);
 					continue;
 				}
 				applied.add(choice.id);
@@ -396,7 +397,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			}
 		}
 		if (applied.size)
-			void refresh().catch(() => warn("TODO audit updated the board, but its panel could not be refreshed."));
+			void refresh().catch(() => notify("TODO audit updated the board, but its panel could not be refreshed.", "warning"));
 		const final = history();
 		const reviews: Reviewed[] = [...accepted].flatMap(([id, keepReason]) => {
 			const item = final.items.get(id);
@@ -415,6 +416,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 							: [];
 					})
 				: [];
+		let noticeLevel: "info" | "warning" = "info";
 		try {
 			if (reviews.length) {
 				checkpoint();
@@ -429,7 +431,8 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					observations,
 				});
 		} catch {
-			lines.push("Review checkpoint unverified; the board changes listed above were applied independently.");
+			noticeLevel = "warning";
+			notices.push("Review checkpoint unverified. Board changes are saved separately.");
 		}
 		let omissionSources: string | undefined;
 		if (decision.omission && job.emptyPeriod && sameEmptyPeriod(job.emptyPeriod, final.emptyPeriod) && !final.hasOpenLoop) {
@@ -444,6 +447,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				lines.push(`Untracked work — please add a TODO: ${decision.omission.work}`);
 			}
 		}
+		if (notices.length && ctx?.mode === "tui") notify(["TODO audit", ...notices].join("\n"), noticeLevel);
 		const itemScope = job.concurrent.length
 			? job.periodic.length
 				? "maintenance and parallel work"
@@ -538,12 +542,12 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				settle(job, result.decision, answered);
 			} else {
 				defer(history());
-				warn(failureNotice(result));
+				notify(failureNotice(result), "warning");
 			}
 		} catch {
 			if (!current(job)) return;
 			if (!handedOff) defer(history());
-			warn("TODO audit could not finish processing; check the persisted board before retrying.");
+			notify("TODO audit could not finish processing; check the persisted board before retrying.", "warning");
 		} finally {
 			clearProgress(job);
 			running = undefined;

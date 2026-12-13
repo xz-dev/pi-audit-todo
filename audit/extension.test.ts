@@ -85,7 +85,7 @@ function harness(enabled = true, liveRuntime?: () => Promise<PrivateRuntime>) {
 			branch.push({ ...nextEntry(), type: "custom", customType, data });
 		}),
 	});
-	const ctx = createMockCtx({ sid, sessionId: sid, branch, model } as Parameters<typeof createMockCtx>[0]);
+	const ctx = createMockCtx({ sessionId: sid, branch, model, mode: "tui", hasUI: true });
 	Object.assign(ctx, { isIdle: () => !working });
 	Object.assign(ctx.sessionManager, { getEntry: (key: string) => branch.find((entry) => entry.id === key) });
 	const refresh = vi.fn(async () => {});
@@ -618,6 +618,44 @@ it.each([keep(1), unverified(1, "The parser is underway, but its integration is 
 	},
 );
 
+it("keeps split guidance and uncertain writes in the receipt alongside a TUI-only rejection", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		h.board([row(1, "in_progress"), row(2), row(3), row(4)]);
+		await h.loops(31);
+		const ref = await h.loop("The parser is active, integration deferred. #3 is waiting for a fixture.");
+		const split = unverified(1, "Track active parser work separately from deferred integration.");
+		h.respond(() => ({ items: [
+			split,
+			{ id: 2, kind: "update", patch: { addBlockedBy: [2] }, sources: [ref], reason: "Invalid prerequisite" },
+			{ id: 3, kind: "update", patch: { description: "Waiting for a fixture" }, sources: [ref], reason: "Fixture missing" },
+			keep(4),
+		] }));
+		const append = vi.mocked(h.pi.appendEntry).getMockImplementation()!;
+		vi.mocked(h.pi.appendEntry).mockImplementationOnce((type, data) => {
+			append(type, data);
+			throw new Error("Lost confirmation after persistence");
+		});
+		await h.command("todo-audit");
+		await flush();
+		expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("#2 not changed"), "info");
+		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ display: true, content: expect.stringContaining(split.reason) }),
+			{ deliverAs: "steer", triggerTurn: false },
+		);
+		const receipt = vi.mocked(h.pi.sendMessage).mock.calls[0][0].content;
+		expect(receipt).toContain("#3 write unverified; check the persisted board");
+		expect(receipt).not.toMatch(/#2|#4|description updated/);
+		const replay = replayAudit(h.branch);
+		expect(replay.items.get(3)?.task.description).toBe("Waiting for a fixture");
+		expect([...replay.reviews.keys()]).toEqual([4]);
+		expect([...replay.observations.keys()]).toEqual([1]);
+	} finally {
+		await h.close();
+	}
+});
+
 it("does not renew a dependent item after its prerequisite changes in the same batch", async () => {
 	const h = harness();
 	try {
@@ -640,10 +678,8 @@ it("does not renew a dependent item after its prerequisite changes in the same b
 		h.board([row(1, "in_progress"), { ...row(2, "in_progress"), blockedBy: [1] }]);
 		await h.loop("Task #1 paused pending clarification. A separate worker is testing task #2.");
 		await vi.waitFor(() => expect(h.pi.sendMessage).toHaveBeenCalledOnce());
-		expect(h.pi.sendMessage).toHaveBeenCalledWith(
-			expect.objectContaining({ content: expect.stringContaining("#2 skipped") }),
-			expect.anything(),
-		);
+		expect(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content).not.toContain("#2 skipped");
+		expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("#2 skipped"), "info");
 		const entry = h.branch.find((e) => e.type === "custom" && e.customType === REVIEW_ENTRY);
 		expect(entry).toMatchObject({ data: [{ id: 1 }] });
 	} finally {
@@ -920,6 +956,45 @@ it("combines the live omission question and due terminal revision in one private
 			{ deliverAs: "steer", triggerTurn: false },
 		);
 		expect(h.state().tasks).toEqual([row(1, "completed")]);
+	} finally {
+		await h.close();
+	}
+});
+
+it.each(["absent", "throwing"])("delivers an omission once when the notification UI is %s", async (ui) => {
+	const h = harness();
+	try {
+		h.board([row(1, "completed")]);
+		h.seedLoops(39);
+		await h.start();
+		const request = await h.human("Fix the parser and verify the CLI.");
+		const omission = { work: "Verify the CLI", sources: [request] };
+		if (ui === "absent") Object.assign(h.ctx, { mode: "print", hasUI: false, ui: undefined });
+		else vi.mocked(h.ctx.ui.notify).mockImplementation(() => { throw new Error("UI unavailable"); });
+		vi.mocked(h.pi.sendMessage).mockImplementation((message) => {
+			h.branch.push({ id: "receipt", parentId: h.branch.at(-1)!.id, timestamp: historyStamp, type: "custom_message", ...message });
+		});
+		h.respond(() => {
+			h.board([{ ...row(1, "completed"), description: "Updated while reviewing" }]);
+			return { items: [keep(1)], omission };
+		});
+		await h.loop("The parser fix is done; CLI verification remains.");
+		await flush();
+		if (ui === "throwing")
+			expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("#1 skipped"), "info");
+		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ display: true, content: expect.stringContaining(omission.work) }),
+			{ deliverAs: "steer", triggerTurn: false },
+		);
+		expect(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content).not.toContain("skipped");
+		await h.close();
+		await h.emit("session_start");
+		h.respond(() => ({ items: [], omission }));
+		await h.loops(15);
+		await flush();
+		expect(h.requests()).toEqual([[1], []]);
+		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
+		expect(h.branch.filter((e) => e.type === "custom" && e.customType === "rpiv-todo-state")).toHaveLength(2);
 	} finally {
 		await h.close();
 	}
@@ -1209,6 +1284,7 @@ it.each(["toolUse", "stop"] as const)(
 			expect(h.state()).toBe(board);
 			expect(h.refresh).not.toHaveBeenCalled();
 			expect(h.pi.sendMessage).not.toHaveBeenCalled();
+			expect(h.ctx.ui.notify).not.toHaveBeenCalled();
 		} finally {
 			await h.close();
 		}
@@ -1271,11 +1347,9 @@ it("reports a failed review checkpoint even for an all-KEEP decision", async () 
 		await flush();
 		expect(h.requests()).toEqual([[1]]);
 		expect(replayAudit(h.branch).reviews.size).toBe(0);
-		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ content: expect.stringContaining("Review checkpoint unverified") }),
-			{ deliverAs: "steer", triggerTurn: false },
-		);
-		expect(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content).not.toContain(keep(1).reason);
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+		expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Review checkpoint"), "warning");
+		expect(vi.mocked(h.ctx.ui.notify).mock.calls[0][0]).not.toContain(keep(1).reason);
 	} finally {
 		await h.close();
 	}
@@ -1294,11 +1368,37 @@ it("reports a rejected self-dependency beside an accepted KEEP", async () => {
 		await h.command("todo-audit");
 		await flush();
 		expect([...replayAudit(h.branch).reviews.keys()]).toEqual([1]);
-		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ content: expect.stringContaining("#2 not changed:") }),
-			{ deliverAs: "steer", triggerTurn: false },
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+		expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("#2 not changed:"), "info");
+		expect(vi.mocked(h.ctx.ui.notify).mock.calls[0][0]).not.toContain(keep(1).reason);
+	} finally {
+		await h.close();
+	}
+});
+
+it("groups already-reviewed evidence and an ineffective update in one TUI notice", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		h.board([row(1, "in_progress"), row(2)]);
+		await h.loops(31);
+		const ref = await h.loop("Task #1 is running; #2 is still pending.");
+		const revision = replayAudit(h.branch).items.get(1)!.revision;
+		h.respond(() => {
+			// Another review accepted the same report while this one was running.
+			h.pi.appendEntry(REVIEW_ENTRY, [{ id: 1, revision, loops: 32, workMs: 0, evidenceCutoff: ref }]);
+			return { items: [keep(1, [ref]), {
+				id: 2, kind: "update", patch: { status: "pending" }, sources: [ref], reason: "Still pending",
+			}] };
+		});
+		await h.command("todo-audit");
+		await flush();
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+		expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(
+			expect.stringMatching(/#1 .*already covers[\s\S]*#2 not changed/), "info",
 		);
-		expect(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content).not.toContain(keep(1).reason);
+		expect(h.refresh).not.toHaveBeenCalled();
+		expect([...replayAudit(h.branch).reviews.keys()]).toEqual([1]);
 	} finally {
 		await h.close();
 	}
@@ -1931,32 +2031,35 @@ it("suppresses the #31 wait across work, checkpoints and reload, lets #39 procee
 	}
 });
 
-it("re-asks both active items after a same-membership revision edit skips the cohort", async () => {
+it.each(["automatic", "manual"])("reports stale %s reviews only in the TUI and re-asks the edited cohort", async (trigger) => {
 	const h = harness();
 	const first = deferred<unknown>();
 	try {
-		h.seedLoops(29);
+		if (trigger === "automatic") h.seedLoops(29);
 		await h.start();
-		const active = [row(1, "in_progress"), row(2, "in_progress")];
+		if (trigger === "manual") await h.loop();
+		const active = [row(18, "in_progress"), row(21, "in_progress")];
 		h.board(active);
 		h.respond(() => first.promise);
-		const src = await h.loop("Separate jobs are running for #1 and #2.");
-		expect(h.requests()).toEqual([[1, 2]]);
+		const src = await h.loop("Separate jobs are running for #18 and #21.");
+		if (trigger === "manual") {
+			expect(h.requests()).toEqual([]);
+			await h.command("todo-audit");
+		}
+		expect(h.requests()).toEqual([[18, 21]]);
 		h.board([active[0], { ...active[1], description: "Edited in place" }]);
 		await h.command("todo-audit");
-		expect(h.requests()).toEqual([[1, 2]]);
+		expect(h.requests()).toEqual([[18, 21]]);
 		h.respond((opts) => ({ items: requested(opts).map((id) => keep(id, [src])) }));
-		first.resolve({ items: [keep(1, [src]), keep(2, [src])] });
+		first.resolve({ items: [keep(18, [src]), keep(21, [src])] });
 		await flush();
-		expect(h.requests()).toEqual([
-			[1, 2],
-			[1, 2],
-		]);
-		expect(vi.mocked(h.pi.sendMessage).mock.calls.map(([receipt]) => receipt.content)).toEqual([
-			expect.stringMatching(/#1 skipped[^\n]*\n#2 skipped/),
-		]);
+		expect(h.requests()).toEqual([[18, 21], [18, 21]]);
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+		expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(
+			expect.stringMatching(/#18 skipped: newer board information[\s\S]*#21 skipped: newer board information/), "info",
+		);
 		const final = replayAudit(h.branch);
-		expect([...final.reviews.keys()]).toEqual([1, 2]);
+		expect([...final.reviews.keys()]).toEqual([18, 21]);
 		expect(final.observations.size).toBe(0);
 		expect(final.activations.size).toBe(0);
 	} finally {
@@ -2058,12 +2161,16 @@ it.each([false, true])(
 			expect(writes()).toBe(before + 1);
 			expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
 				expect.objectContaining({
-					content: expect.stringMatching(
-						/maintenance and parallel work[\s\S]*#1 skipped[\s\S]*#2 skipped[\s\S]*#3 skipped[\s\S]*#4 pending → completed[\s\S]*#5 unverified/,
-					),
+					display: true,
+					content: expect.stringMatching(/#4 pending → completed[\s\S]*#5 unverified/),
 				}),
 				{ deliverAs: "steer", triggerTurn: false },
 			);
+			expect(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content).not.toContain("skipped");
+			expect(h.ctx.ui.notify).toHaveBeenCalledWith(
+				expect.stringMatching(/#1 skipped[\s\S]*#2 skipped[\s\S]*#3 skipped/), "info",
+			);
+			expect(vi.mocked(h.ctx.ui.notify).mock.calls[0][0]).not.toMatch(/#4|#5/);
 			await h.loops(1);
 			expect(h.requests()).toEqual([[1, 2, 3, 4, 5]]);
 			h.respond(() => ({ items: [keep(3)] }));
