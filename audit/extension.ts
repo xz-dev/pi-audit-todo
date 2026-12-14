@@ -320,6 +320,9 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		const originalBoard = getState(sid(job.ctx));
 		const notices: string[] = [];
 		const lines: string[] = [];
+		const verifyProgress: string[] = [];
+		const verifyFacts: string[] = [];
+		const verifyWrites: string[] = [];
 		const accepted = new Map<number, string | undefined>();
 		const applied = new Set<number>();
 		const handled = new Set<number>();
@@ -345,6 +348,8 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				answered.set(choice.id, question);
 				observations.push(question);
 				lines.push(`#${choice.id} unverified: ${reason}`);
+				const targets = before.task.status === "in_progress" ? verifyProgress : verifyFacts;
+				targets.push(`#${choice.id}`);
 				continue;
 			}
 			if (choice.kind === "keep") {
@@ -387,13 +392,14 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				applied.add(choice.id);
 				accepted.set(choice.id, undefined);
 				lines.push(
-					`#${choice.id} ${changes(
+					`Applied: #${choice.id} ${changes(
 						before.task,
 						passed.state.tasks.find((t) => t.id === choice.id),
 					)}: ${reason}`,
 				);
 			} catch {
-				lines.push(`#${choice.id} write unverified; check the persisted board before retrying.`);
+				lines.push(`#${choice.id} write unverified: The board may already contain the change.`);
+				verifyWrites.push(`#${choice.id}`);
 			}
 		}
 		if (applied.size)
@@ -444,10 +450,28 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			// A finding belongs to its frozen evidence. A newer report may have completed that work.
 			if (anchorIndex >= 0 && !evidence(branch.slice(anchorIndex + 1)).size && !alreadySent) {
 				omissionSources = signature;
-				lines.push(`Untracked work — please add a TODO: ${decision.omission.work}`);
+				lines.push(
+					`Untracked work: ${decision.omission.work}`,
+					"Add the missing TODO. Continue if the work is still authorized and can proceed.",
+					"If blocked, track it as pending with its prerequisite or resumption condition.",
+				);
 			}
 		}
 		if (notices.length && ctx?.mode === "tui") notify(["TODO audit", ...notices].join("\n"), noticeLevel);
+		if (verifyProgress.length)
+			lines.push(
+				`\nFor ${verifyProgress.join(", ")}: Verify actual progress before changing the board.`,
+				"Continue authorized work that can proceed. Keep only work actually underway in_progress.",
+				"Mark paused work pending. Record its prerequisite or resumption condition.",
+				"If only part can proceed, track the deferred part separately.",
+			);
+		if (verifyFacts.length)
+			lines.push(`\nFor ${verifyFacts.join(", ")}: Verify the missing facts before changing the board.`);
+		if (verifyWrites.length)
+			lines.push(
+				`\nFor ${verifyWrites.join(", ")}: Check the persisted board before retrying.`,
+				"Retry only if the change is missing and still valid.",
+			);
 		const itemScope = job.concurrent.length
 			? job.periodic.length
 				? "maintenance and parallel work"
@@ -462,7 +486,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					content: [
 						`TODO audit · ${scope}`,
 						...lines,
-						"Board bookkeeping only; this does not authorize or request additional work.",
+						"\nThis audit grants no new authority. Stay within the user's existing instructions.",
 					].join("\n"),
 					details: { key: job.key, ...(omissionSources && { omissionSources }) },
 				},
