@@ -25,7 +25,7 @@ A **check** collects eligible work; it does not necessarily start a private revi
 | Working time | At **10, 20, 30, … minutes** of ordinary work on the branch, even when only a participating child is working. Resuming at minute 36 leaves the next time check at 40. |
 | `/todo-audit` | Checks now using the same eligibility rules and pending work; it does not make an omission check due early. |
 
-An empty board can still contain `completed` or `deleted` rows. A new conversation that stays empty checks for omissions at loops **10, 25, 40, …**. If the last unfinished item clears at loop 42, its first omission check is at 52 and the next at 67. Adding a `pending` or `in_progress` item stops this schedule; the next drain starts a fresh 10-loop wait. Reopening the same branch neither resets the wait nor replays missed checks. A concrete, evidence-backed omission prompts the main agent to add a TODO; the auditor does not add it, ask the agent to execute it, or start a new turn. No finding means no omission message. Partial omissions on a nonempty board are not checked.
+An empty board can still contain `completed` or `deleted` rows. A new conversation that stays empty checks for omissions at loops **10, 25, 40, …**. If the last unfinished item clears at loop 42, its first omission check is at 52 and the next at 67. Adding a `pending` or `in_progress` item stops this schedule; the next drain starts a fresh 10-loop wait. Reopening the same branch neither resets the wait nor replays missed checks. A concrete, evidence-backed omission prompts the main agent to add the missing TODO and continue the work if it is still authorized and can proceed. The auditor itself does not add the task, execute it or start a turn. No finding means no omission message. Partial omissions on a nonempty board are not checked.
 
 Each item ages independently from its last real change or a newer accepted review. It becomes due **strictly after 30 ordinary main loops or 30 minutes of ordinary work**. An item with a loop-0 baseline is not due by loop age at 30 and becomes eligible at 31. Pending tasks are included; an unchanged completed or deleted revision is reviewed once if accepted. `todo list` and no-op writes do not refresh age.
 
@@ -50,10 +50,12 @@ After bounded recovery is exhausted before a decision is handed off, the audit r
 Automatic reviews and `/todo-audit` use the same rules:
 
 - **TUI only:** One transient notice groups stale results, evidence already covered by a newer review, and rejected or ineffective operations that changed nothing. A failed review checkpoint makes it a warning. If the TUI is unavailable, these details still stay out of model context.
-- **Main agent and operator:** At most one visible receipt reports actual board changes, missing evidence, work that needs splitting, uncertain writes or missing TODOs. It does not start a turn or authorize work.
+- **Main agent and operator:** One visible receipt groups instructions by outcome when there are changes or findings to report. It can request follow-up within the user's existing instructions. It grants no new authority and does not start a turn.
 - **Internal only:** Accepted KEEP reasons stay in the branch's review records. A successful all-KEEP review without a missing TODO stays silent.
 
-For example, if the board changed during review and the audit skips #18 and #21, only the TUI shows why. If the same review also moves #9 to `pending`, the agent receives only #9's change and its reason.
+**Mixed review:** If the audit moves #9 to `pending`, cannot verify activity on #10 and loses confirmation of a write to #11, the receipt labels #9 as **applied**. It asks the agent to verify progress on #10 and continue authorized work where possible. For #11, the agent should check the persisted board and retry only if the change is missing and still valid. If the audit keeps #12 and skips stale #13, neither appears in the receipt. Only the TUI explains the skip.
+
+**Missing TODO:** If you requested a fix and verification but only the fix was tracked and completed, the reminder asks the agent to add the verification TODO and run the check if still authorized and feasible. If a test fixture is missing, the agent should record the task as `pending` and name the fixture it needs.
 
 ## Active, paused, and unverified tasks
 
