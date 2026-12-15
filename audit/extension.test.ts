@@ -100,6 +100,7 @@ function harness(enabled = true, liveRuntime?: () => Promise<PrivateRuntime>) {
 		activity: Object.assign(activity, { open: async () => {}, close: async () => {} }),
 		createRuntime: liveRuntime ?? createRuntime,
 		run,
+		onEvaluate: (evaluation) => evaluations.push(evaluation),
 	});
 	const emit = async (name: string, ev = {}) => {
 		for (const handle of captured.events.get(name) ?? []) await handle(ev, ctx);
@@ -144,6 +145,7 @@ function harness(enabled = true, liveRuntime?: () => Promise<PrivateRuntime>) {
 			},
 		});
 	const turnEnd = (messageEntryId: string) => emit("turn_end", { messageEntryId, outcome: "completed" });
+	const evaluations: Array<{ loops: number; workMs: number; items: boolean; omission: boolean }> = [];
 	return {
 		branch,
 		pi,
@@ -156,19 +158,26 @@ function harness(enabled = true, liveRuntime?: () => Promise<PrivateRuntime>) {
 		closeTool,
 		turnEnd,
 		requests: () => run.mock.calls.map(([opts]) => requested(opts)),
+		/** Automatic eligibility evaluations, observed separately from private prompts. */
+		evaluations,
+		/** A real ordinary main turn start, as Pi emits before each model request, including after tools. */
+		turnStart: () => emit("turn_start"),
 		seedLoops(count: number) {
 			for (let i = 0; i < count; i++) closeTool(openTool());
 		},
+		/** Tool-driven main loops: each starts a turn, closes its tool batch and ends the turn. */
 		async loops(count: number) {
 			for (let i = 0; i < count; i++) {
+				await emit("turn_start");
 				const entry = openTool();
 				closeTool(entry);
 				await turnEnd(entry);
 			}
 		},
 		async human(text: string) {
-			const entry = user(text);
 			await emit("message_start", { message: { role: "user", content: text } });
+			const entry = user(text);
+			await emit("message_end", { message: { role: "user", content: text } });
 			return entry;
 		},
 		childWork: (busy: boolean) => activity.observe(remote, busy),
@@ -388,6 +397,7 @@ it.each([false, true])("recovers setup and corrects text in one child; receipt f
 		await h.loop();
 		h.board([row(1, "in_progress"), row(2, "in_progress")]);
 		await h.loop("Task #1 is debugging fixtures; Task #2 waits for #1 before testing.");
+		await h.turnStart();
 		await vi.waitFor(() => expect(h.pi.sendMessage).toHaveBeenCalledOnce());
 		expect(h.state().tasks[1]).toMatchObject({ status: "pending", blockedBy: [1] });
 		expect(prompts).toHaveLength(2);
@@ -516,6 +526,7 @@ it.each(["loops", "work time"])("reports final setup failure once and honors bac
 		if (threshold === "loops") {
 			h.closeTool(tool);
 			await h.turnEnd(tool);
+			await h.turnStart();
 		} else {
 			h.advance(1);
 			await h.command("todo-audit");
@@ -557,6 +568,7 @@ it("writes a private result through the board once, keeps siblings with reasons,
 		}));
 		h.board([a, row(2, "in_progress")]);
 		await h.loop("Task #2 work has stopped until task #1 fixes the fixture.");
+		await h.turnStart();
 		await vi.waitFor(() => expect(h.pi.sendMessage).toHaveBeenCalledOnce());
 		expect(h.state().tasks[1]).toMatchObject({ status: "pending", blockedBy: [1] });
 		expect(replayAudit(h.branch).items.get(2)?.task).toMatchObject({ status: "pending", blockedBy: [1] });
@@ -597,6 +609,7 @@ it.each([keep(1), unverified(1, "The parser is underway, but its integration is 
 				],
 			}));
 			await h.loop("Task #2 is no longer underway and waits for task #3's fixture.");
+			await h.turnStart();
 			await vi.waitFor(() => expect(h.pi.sendMessage).toHaveBeenCalledOnce());
 			const receipt = vi.mocked(h.pi.sendMessage).mock.calls[0];
 			expect(receipt).toMatchObject([
@@ -632,6 +645,7 @@ it("groups unverified active work without asking to start an unverified pending 
 			unverified(43, "No separate link review report."),
 		] }));
 		await h.loop();
+		await h.turnStart();
 		await flush();
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
 		const receipt = String(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content);
@@ -746,6 +760,7 @@ it("does not renew a dependent item after its prerequisite changes in the same b
 		}));
 		h.board([row(1, "in_progress"), { ...row(2, "in_progress"), blockedBy: [1] }]);
 		await h.loop("Task #1 paused pending clarification. A separate worker is testing task #2.");
+		await h.turnStart();
 		await vi.waitFor(() => expect(h.pi.sendMessage).toHaveBeenCalledOnce());
 		expect(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content).not.toContain("#2 skipped");
 		expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("#2 skipped"), "info");
@@ -756,7 +771,7 @@ it("does not renew a dependent item after its prerequisite changes in the same b
 	}
 });
 
-it("checks at 40 minutes, not at 30 minutes plus 1 ms or while idle", async () => {
+it("checks at a start observing 40 minutes, not at 30 minutes plus 1 ms, while idle or from a timer", async () => {
 	vi.useFakeTimers();
 	const h = harness();
 	try {
@@ -766,17 +781,25 @@ it("checks at 40 minutes, not at 30 minutes plus 1 ms or while idle", async () =
 		h.respond(() => ({ items: [keep(1)] }));
 		h.advance(WORK_LIMIT_MS * 2);
 		await vi.advanceTimersByTimeAsync(WORK_LIMIT_MS * 2);
+		await h.turnStart();
 		expect(h.run).not.toHaveBeenCalled();
 		await h.startWork();
 		h.advance(WORK_LIMIT_MS);
 		await vi.advanceTimersByTimeAsync(WORK_LIMIT_MS);
+		await h.turnStart();
 		expect(h.run).not.toHaveBeenCalled();
 		h.advance(1);
 		await vi.advanceTimersByTimeAsync(1);
+		await h.turnStart();
 		expect(h.run).not.toHaveBeenCalled();
 		h.advance(10 * MINUTE - 1);
 		await vi.advanceTimersByTimeAsync(10 * MINUTE - 1);
+		expect(h.run).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
+		await h.turnStart();
 		expect(h.run).toHaveBeenCalledOnce();
+		expect(h.evaluations.map(({ items }) => items)).toEqual([true, true, false, true]);
+		await flush();
 		expect(replayAudit(h.branch).reviews.has(1)).toBe(true);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
 		await h.settle();
@@ -895,6 +918,9 @@ it("keeps the manual check from aging a loop-zero item until its 31st tool-only 
 		const closed = h.branch.at(-1)!.id;
 		await h.turnEnd(tool);
 		await flush();
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
+		await flush();
 		expect(replayAudit(h.branch).loops).toBe(31);
 		expect(h.requests()).toEqual([[1]]);
 		expect(h.run.mock.calls[0][0].fork.anchorId).toBe(closed);
@@ -936,10 +962,13 @@ it("checks the empty board at live loops 10, 25 and 40, not the first loop or it
 		await h.loops(14);
 		expect(h.requests()).toEqual([[]]);
 		await h.loops(1);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[], []]);
 		await h.loops(14);
 		expect(h.requests()).toEqual([[], []]);
 		await h.loops(1);
+		expect(h.requests()).toEqual([[], []]);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[], [], []]);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
 	} finally {
@@ -961,6 +990,8 @@ it("skips a nonempty board and cancels an empty-period wait on refill", async ()
 		h.board([row(1, "completed")]);
 		h.respond(() => ({ items: [], omission: null }));
 		await h.loops(10);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[]]);
 	} finally {
 		await h.close();
@@ -978,6 +1009,8 @@ it("resumes after nine empty loops without resetting or replaying earlier checks
 		await h.settle();
 		expect(h.requests()).toEqual([]);
 		await h.loops(1);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[]]);
 		await h.close();
 		await h.emit("session_start");
@@ -998,6 +1031,7 @@ it("does not run item maintenance early at an omission-only checkpoint", async (
 		expect(h.requests()).toEqual([[], [], [], []]);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
 		await h.loops(1);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[], [], [], [], [1]]);
 		await flush();
 		expect(replayAudit(h.branch).reviews.has(1)).toBe(true);
@@ -1016,6 +1050,9 @@ it("combines the live omission question and due terminal revision in one private
 		const request = await h.human("Fix the parser and verify the CLI.");
 		h.respond(() => ({ items: [keep(1)], omission: { work: "Verify the CLI", sources: [request] } }));
 		await h.loop("The parser fix is done; CLI verification remains.");
+		await flush();
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		await flush();
 		expect(h.requests()).toEqual([[1]]);
 		expect(replayAudit(h.branch).reviews.get(1)?.keepReason).toBe(keep(1).reason);
@@ -1051,6 +1088,7 @@ it.each(["absent", "throwing"])("delivers an omission once when the notification
 			return { items: [keep(1)], omission };
 		});
 		await h.loop("The parser fix is done; CLI verification remains.");
+		await h.turnStart();
 		await flush();
 		if (ui === "throwing")
 			expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("#1 skipped"), "info");
@@ -1063,6 +1101,7 @@ it.each(["absent", "throwing"])("delivers an omission once when the notification
 		await h.emit("session_start");
 		h.respond(() => ({ items: [], omission }));
 		await h.loops(15);
+		await h.turnStart();
 		await flush();
 		expect(h.requests()).toEqual([[1], []]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
@@ -1084,6 +1123,7 @@ it("asks the agent to track a blocked omission without writing the board or repe
 			h.branch.push({ id: "receipt", parentId: h.branch.at(-1)!.id, timestamp: historyStamp, type: "custom_message", ...message });
 		});
 		await h.loops(9);
+		await h.turnStart();
 		await flush();
 		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({ content: expect.stringContaining(work) }),
@@ -1096,6 +1136,7 @@ it("asks the agent to track a blocked omission without writing the board or repe
 		await h.close();
 		await h.emit("session_start");
 		await h.loops(15);
+		await h.turnStart();
 		await flush();
 		expect(h.requests()).toEqual([[], []]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
@@ -1112,6 +1153,7 @@ it.each(["refill", "newer completion"])("does not publish an omission after %s",
 		const request = await h.human("Verify the CLI.");
 		h.respond(() => answer.promise);
 		await h.loops(10);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[]]);
 		if (stale === "refill") {
 			h.board([row(1)]);
@@ -1161,6 +1203,9 @@ it("waits for the first newly completed owner loop before checking overdue start
 		h.closeTool(tool);
 		await h.turnEnd(tool);
 		await flush();
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
+		await flush();
 		expect(replayAudit(h.branch).reviews.get(1)?.loops).toBe(32);
 		expect(h.requests()).toEqual([[1]]);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
@@ -1186,12 +1231,15 @@ it.each([
 		expect(h.requests()).toEqual([]);
 
 		await h.loops(1);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		await flush();
 		expect(replayAudit(h.branch).loops).toBe(resumeAt + 1);
 		expect(h.requests()).toEqual([[1]]);
 		await h.loops(nextAt - resumeAt - 2);
 		expect(h.requests()).toEqual([[1]]);
 		await h.loops(1);
+		await h.turnStart();
 		await flush();
 		expect(replayAudit(h.branch).loops).toBe(nextAt);
 		expect(h.requests()).toEqual([[1], [2]]);
@@ -1211,6 +1259,7 @@ it("does not repeat an unchanged unverified question on a second attachment", as
 		h.respond(() => ({ items: [unverified(1, "No new evidence")] }));
 		await h.emit("session_start");
 		await h.loops(1);
+		await h.turnStart();
 		await flush();
 		expect(h.requests()).toEqual([[1]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
@@ -1218,6 +1267,7 @@ it("does not repeat an unchanged unverified question on a second attachment", as
 		await h.emit("session_shutdown");
 		await h.emit("session_start");
 		await h.loops(1);
+		await h.turnStart();
 		await flush();
 		expect(h.requests()).toEqual([[1]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
@@ -1226,7 +1276,7 @@ it("does not repeat an unchanged unverified question on a second attachment", as
 	}
 });
 
-it("checks immediately on explicit branch navigation and keeps the next checkpoint at 480", async () => {
+it("checks the selected branch at its next main start after navigation and keeps the next checkpoint at 480", async () => {
 	const h = harness();
 	try {
 		await h.start();
@@ -1238,11 +1288,16 @@ it("checks immediately on explicit branch navigation and keeps the next checkpoi
 		await h.emit("session_tree");
 		await flush();
 		expect(replayAudit(h.branch).loops).toBe(467);
+		expect(h.evaluations).toEqual([]);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
+		await flush();
 		expect(h.requests()).toEqual([[1]]);
 		await h.emit("session_tree");
 		await h.loops(12);
 		expect(h.requests()).toEqual([[1]]);
 		await h.loops(1);
+		await h.turnStart();
 		await flush();
 		expect(replayAudit(h.branch).loops).toBe(480);
 		expect(h.requests()).toEqual([[1], [2]]);
@@ -1253,7 +1308,7 @@ it("checks immediately on explicit branch navigation and keeps the next checkpoi
 	}
 });
 
-it("resumes at minute 36 and collects child-only work at minute 40 without a loop", async () => {
+it("resumes at minute 36 and lets the next main start collect child-only work crossing minute 40", async () => {
 	vi.useFakeTimers();
 	const h = harness();
 	const result = deferred<unknown>();
@@ -1269,8 +1324,13 @@ it("resumes at minute 36 and collects child-only work at minute 40 without a loo
 		await h.work(3);
 		expect(h.run).not.toHaveBeenCalled();
 		await h.work(1);
-		expect(h.requests()).toEqual([[1]]);
+		expect(h.evaluations).toEqual([]);
+		expect(h.requests()).toEqual([]);
 		h.childWork(false);
+		await h.work(60);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
+		expect(h.requests()).toEqual([[1]]);
 		h.board([row(1), row(2)]);
 		h.advance(WORK_LIMIT_MS * 2);
 		await vi.advanceTimersByTimeAsync(WORK_LIMIT_MS * 2);
@@ -1286,7 +1346,7 @@ it("resumes at minute 36 and collects child-only work at minute 40 without a loo
 	}
 });
 
-it("collects a shared work checkpoint crossed during a non-check rearm", async () => {
+it("collects a work checkpoint crossed during model selection and timers only at the next main start", async () => {
 	vi.useFakeTimers();
 	const h = harness();
 	try {
@@ -1298,11 +1358,17 @@ it("collects a shared work checkpoint crossed during a non-check rearm", async (
 		h.advance(10 * MINUTE - 1);
 		await h.emit("model_select");
 		expect(h.run).not.toHaveBeenCalled();
-		h.advanceAfterClockSample(1);
+		h.advance(1);
 		await h.emit("model_select");
+		await h.emit("agent_settled", { aborted: false });
+		await h.emit("session_compact");
+		await vi.advanceTimersByTimeAsync(10 * MINUTE);
+		expect(h.evaluations).toEqual([]);
 		expect(h.run).not.toHaveBeenCalled();
-		await vi.advanceTimersByTimeAsync(1);
+		await h.turnStart();
+		expect(h.evaluations).toHaveLength(1);
 		expect(h.requests()).toEqual([[1]]);
+		await flush();
 		expect(replayAudit(h.branch).reviews.has(1)).toBe(true);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
 	} finally {
@@ -1325,7 +1391,8 @@ async function startTimedBoard(
 	}
 	h.pi.appendEntry(CLOCK_ENTRY, minutes * MINUTE);
 	await h.start();
-	await h.loop(); // Consume the initial check before any item is due.
+	await h.loop();
+	await h.turnStart(); // Consume the initial check before any item is due.
 	h.respond((opts) => ({ items: requested(opts).map((id) => keep(id)) }));
 	await h.startWork();
 }
@@ -1348,6 +1415,9 @@ it.each(["toolUse", "stop"] as const)(
 			h.closeTool(tool);
 			const resultIndex = h.branch.length - 1;
 			await h.turnEnd(tool);
+			await flush();
+			expect(h.requests()).toEqual([]);
+			await h.turnStart();
 			await flush();
 			expect(h.requests()).toEqual([[9, 10, 11, 12, 13, 16, 17, 20]]);
 			const anchor = h.run.mock.calls[0][0].fork.anchorId;
@@ -1392,6 +1462,9 @@ it.each([false, true])("collects after generation retry at minute 100 (edit #11:
 		await flush();
 		expect(h.requests()).toEqual([]);
 		await h.loop("#9 testing paused until integration; #10 integration is underway.");
+		await flush();
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		await flush();
 		expect(h.requests()).toEqual([edit ? [9, 10] : [9, 10, 11]]);
 		expect(h.refresh).toHaveBeenCalledOnce();
@@ -1493,6 +1566,8 @@ it("batches adjacent deadlines across foreground turns at minute 40", async () =
 		await h.emit("turn_start");
 		await h.work(0.5);
 		await h.loop();
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[1, 2, 3, 4]]);
 	} finally {
 		await h.close();
@@ -1510,6 +1585,8 @@ it("drains missed minute-40 and minute-50 checks together at minute 53", async (
 		await h.work(3);
 		expect(h.requests()).toEqual([]);
 		await h.loop();
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[1, 2, 3]]);
 	} finally {
 		await h.close();
@@ -1524,6 +1601,7 @@ it.each([true, false])("holds arrivals when the previous inquiry settles before 
 		await startTimedBoard(h, 1, 30, [[1, 1], [2, 12], [3, 21]]);
 		h.respond(() => first.promise);
 		await h.work(10);
+		await h.turnStart();
 		const frozen = h.run.mock.calls[0][0].prompt("result.json");
 		await h.emit("turn_start");
 		await h.work(10);
@@ -1542,6 +1620,8 @@ it.each([true, false])("holds arrivals when the previous inquiry settles before 
 			first.resolve({ items: [keep(1)] });
 		}
 		await flush();
+		expect(h.requests()).toEqual([[1]]);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[1], [2, 3]]);
 	} finally {
 		first.resolve({ items: [] });
@@ -1556,13 +1636,19 @@ it("merges arrivals on retry without moving the next work checkpoint", async () 
 		await startTimedBoard(h, 1, 30, [[1, 1], [2, 10], [3, 12]]);
 		h.respond(() => undefined);
 		await h.work(10);
+		await h.turnStart();
+		await flush();
 		expect(h.requests()).toEqual([[1]]);
 		h.respond((opts) => ({ items: requested(opts).map((id) => keep(id)) }));
 		await h.work(1);
+		await h.turnStart();
+		await flush();
 		expect(h.requests()).toEqual([[1], [1, 2]]);
 		await h.work(8);
+		await h.turnStart();
 		expect(h.run).toHaveBeenCalledTimes(2);
 		await h.work(1);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[1], [1, 2], [3]]);
 	} finally {
 		await h.close();
@@ -1581,6 +1667,9 @@ it.each([true, false])("revokes a deferred check on abort (timer fired: %s) and 
 		expect(h.run).not.toHaveBeenCalled();
 		h.childWork(true);
 		await h.work(10);
+		expect(h.requests()).toEqual([]);
+		await h.human("Continue on the current board.");
+		await h.turnStart();
 		expect(h.requests()).toEqual([[1]]);
 	} finally {
 		await h.close();
@@ -1643,7 +1732,11 @@ it.each([35, 40])("collects both ages once at loop 90 ending at minute %i", asyn
 		await h.work(minute - 30);
 		expect(h.run).not.toHaveBeenCalled();
 		await h.loop();
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
+		expect(h.requests()).toEqual([[1, 2]]);
 		await h.work(40 - minute);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[1, 2]]);
 	} finally {
 		await h.close();
@@ -1674,9 +1767,16 @@ it.each([
 		h.respond((opts) => ({ items: requested(opts).map((id) => keep(id)) }));
 		await h.command("todo-audit");
 		expect(h.run).not.toHaveBeenCalled();
+		expect(h.ctx.ui.notify).toHaveBeenCalledWith(
+			"TODO audit: a check cannot start yet; run /todo-audit again.",
+			"info",
+		);
 		h.closeTool(tool);
 		const closed = h.branch.at(-1)!.id;
 		await h.settle();
+		await flush();
+		expect(h.requests()).toEqual([]);
+		await h.command("todo-audit");
 		await flush();
 		// Changed revisions have fresh ages; the open-tool loop made the untouched younger items due.
 		expect(h.requests()).toEqual([expected]);
@@ -1707,7 +1807,8 @@ it("holds checks at 30 and 60 behind an open prefix and asks for {2,3,4} exactly
 		expect(h.run).not.toHaveBeenCalled();
 		h.respond(() => ({ items: [2, 3, 4].map((id) => keep(id, [source])) }));
 		h.closeTool(tool);
-		await h.settle();
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		await flush();
 		expect(replayAudit(h.branch).loops).toBe(67);
 		expect(h.requests()).toEqual([[2, 3, 4]]);
@@ -1748,6 +1849,8 @@ it("makes one actual private initial prompt and no KEEP receipt for all 37 overd
 		expect(h.run).not.toHaveBeenCalled();
 		h.closeTool(tool);
 		await h.turnEnd(tool);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		await vi.waitFor(() => expect(replayAudit(h.branch).reviews.size).toBe(37));
 		expect(h.requests()).toEqual([ids]);
 		expect(ask).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`each of these IDs: ${ids.join(", ")}.`));
@@ -1775,12 +1878,16 @@ it("freezes A/B during its own inquiry and drains C/D as a separate complete set
 		h.respond((opts) => (requested(opts)[0] === 1 ? first.promise : { items: [keep(3), keep(4)] }));
 		await queueAB(h);
 		const initial = h.run.mock.calls[0][0].prompt("result.json");
-		await h.loops(9);
+		await h.loops(29);
 		await h.command("todo-audit");
 		expect(h.requests()).toEqual([[1, 2]]);
 		expect(h.run.mock.calls[0][0].prompt("result.json")).toBe(initial);
+		expect(replayAudit(h.branch).loops).toBe(60);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
 		first.resolve({ items: [keep(1), keep(2)] });
+		await flush();
+		expect(h.requests()).toEqual([[1, 2]]);
+		await h.turnStart();
 		await flush();
 		expect(h.requests()).toEqual([
 			[1, 2],
@@ -1854,7 +1961,7 @@ it.each(["before failure", "during cooldown"])(
 			expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/Result corrections exhausted[\s\S]*Missing\s+#1\./), "warning");
 			expect(h.pi.sendMessage).not.toHaveBeenCalled();
 			expect(replayAudit(h.branch).reviews.size).toBe(0);
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(0);
 			if (failCombined) {
 				expect(replayAudit(h.branch).delay?.loops).toBe(31);
 				await h.loops(9);
@@ -1867,9 +1974,10 @@ it.each(["before failure", "during cooldown"])(
 			await vi.advanceTimersByTimeAsync(59_999);
 			await h.command("todo-audit");
 			expect(h.requests()).toEqual([[1, 2]]);
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(0);
 			h.advance(1);
 			await vi.advanceTimersByTimeAsync(1);
+			await h.turnStart();
 			const combined = [1, 2, 3, 4];
 			const requests = [[1, 2], combined];
 			if (failCombined) {
@@ -1882,15 +1990,16 @@ it.each(["before failure", "during cooldown"])(
 				}
 				expect(h.pi.sendMessage).not.toHaveBeenCalled();
 				expect(replayAudit(h.branch).reviews.size).toBe(0);
-				expect(vi.getTimerCount()).toBe(1);
+				expect(vi.getTimerCount()).toBe(0);
 				h.advance(59_999);
 				await vi.advanceTimersByTimeAsync(59_999);
 				await h.command("todo-audit");
 				expect(h.requests()).toEqual(requests);
 				expect(h.pi.sendMessage).not.toHaveBeenCalled();
-				expect(vi.getTimerCount()).toBe(1);
+				expect(vi.getTimerCount()).toBe(0);
 				h.advance(1);
 				await vi.advanceTimersByTimeAsync(1);
+				await h.turnStart();
 				requests.push(combined);
 			}
 			await vi.waitFor(() => expect(replayAudit(h.branch).reviews.size).toBe(4));
@@ -1917,13 +2026,13 @@ it.each(["pending", "in flight"])("delays a manually cancelled %s demand even on
 		await h.loops(59);
 		const tool = mode === "pending" ? h.openTool("New progress details for #1.") : undefined;
 		h.respond(() => obsolete.promise);
-		if (tool) await h.command("todo-audit");
-		else await h.loops(1);
+		await h.loops(1);
+		await h.turnStart();
 		expect(h.requests()).toEqual(tool ? [] : [[1]]);
 		await h.command("cancel-todo-audit");
 		expect(h.run.mock.calls.every(([opts]) => opts.signal?.aborted)).toBe(true);
 		expect(h.branch.find((entry) => entry.type === "custom" && entry.customType === DELAY_ENTRY)).toMatchObject({
-			data: expect.objectContaining({ loops: tool ? 59 : 60 }),
+			data: expect.objectContaining({ loops: 60 }),
 		});
 		if (tool) h.closeTool(tool);
 		obsolete.resolve({ items: [keep(1)] });
@@ -1935,6 +2044,8 @@ it.each(["pending", "in flight"])("delays a manually cancelled %s demand even on
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
 		h.respond(() => ({ items: [keep(1)] }));
 		await h.loops(1);
+		expect(h.requests()).toEqual(tool ? [] : [[1]]);
+		await h.turnStart();
 		await flush();
 		expect(h.requests()).toEqual(tool ? [[1]] : [[1], [1]]);
 		expect(replayAudit(h.branch).reviews.has(1)).toBe(true);
@@ -2024,6 +2135,8 @@ it("drains a blocked checkpoint when compaction finds a usable prefix without re
 		h.respond(() => first.promise);
 		await h.emit("session_compact");
 		await h.emit("session_compact");
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		expect(h.requests()).toEqual([[1]]);
 		expect(h.run.mock.calls[0][0].signal?.aborted).toBe(false);
 		first.resolve({ items: [keep(1)] });
@@ -2054,6 +2167,9 @@ it("suppresses the #31 wait across work, checkpoints and reload, lets #39 procee
 		h.board([task, row(39)]);
 		h.respond((opts) => ({ items: requested(opts).map((id) => keep(id)) }));
 		await advance(21 * MINUTE);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
+		await flush();
 		expect(h.requests()).toEqual([[31]]);
 		const answered = replayAudit(h.branch).observations.get(31);
 		expect(answered?.frontier).toBe(h.lastReport());
@@ -2074,6 +2190,9 @@ it("suppresses the #31 wait across work, checkpoints and reload, lets #39 procee
 		expect(h.requests()).toEqual([[31]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
 		await advance(240_000);
+		expect(h.requests()).toEqual([[31]]);
+		await h.turnStart();
+		await flush();
 		expect(h.requests()).toEqual([[31], [39]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
 		expect(replayAudit(h.branch).reviews.has(39)).toBe(true);
@@ -2092,6 +2211,9 @@ it("suppresses the #31 wait across work, checkpoints and reload, lets #39 procee
 		expect(h.requests()).toEqual([[31], [39], [31]]);
 		h.respond(() => ({ items: [keep(31, [newer])] }));
 		second31.resolve({ items: [keep(31)] });
+		await flush();
+		expect(h.requests()).toEqual([[31], [39], [31]]);
+		await h.command("todo-audit");
 		await flush();
 		expect(h.requests()).toEqual([[31], [39], [31], [31]]);
 		expect(vi.mocked(h.pi.sendMessage).mock.calls.map(([receipt]) => receipt.content)).toEqual([
@@ -2117,6 +2239,10 @@ it.each(["automatic", "manual"])("reports stale %s reviews only in the TUI and r
 		h.board(active);
 		h.respond(() => first.promise);
 		const src = await h.loop("Separate jobs are running for #18 and #21.");
+		if (trigger === "automatic") {
+			expect(h.requests()).toEqual([]);
+			await h.turnStart();
+		}
 		if (trigger === "manual") {
 			expect(h.requests()).toEqual([]);
 			await h.command("todo-audit");
@@ -2127,6 +2253,9 @@ it.each(["automatic", "manual"])("reports stale %s reviews only in the TUI and r
 		expect(h.requests()).toEqual([[18, 21]]);
 		h.respond((opts) => ({ items: requested(opts).map((id) => keep(id, [src])) }));
 		first.resolve({ items: [keep(18, [src]), keep(21, [src])] });
+		await flush();
+		expect(h.requests()).toEqual([[18, 21]]);
+		await h.command("todo-audit");
 		await flush();
 		expect(h.requests()).toEqual([[18, 21], [18, 21]]);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
@@ -2201,6 +2330,9 @@ it.each([false, true])(
 			h.respond(() => first.promise);
 			await h.loops(4);
 			const src = await h.loop("Task #4 completed.");
+			expect(h.requests()).toEqual([]);
+			await h.turnStart();
+			await flush();
 			expect(h.requests()).toEqual([[1, 2, 3, 4, 5]]);
 			const prompt = h.run.mock.calls[0][0].prompt("result.json");
 			expect(prompt).toContain("Periodic maintenance IDs: 3, 4, 5.");
@@ -2265,8 +2397,10 @@ it.each([false, true])(
 it("collects 18/19/20 activations together and resumes only the unverified part of their group", async () => {
 	const h = harness();
 	try {
-		h.seedLoops(17);
+		h.seedLoops(16);
 		await h.start();
+		await h.loop();
+		await h.turnStart();
 		const tasks = [18, 19, 20].map((id) => row(id, "in_progress"));
 		h.board(tasks.slice(0, 1));
 		await h.loop("#18 has its own running job.");
@@ -2280,6 +2414,8 @@ it("collects 18/19/20 activations together and resumes only the unverified part 
 		await h.loops(9);
 		h.board([...tasks, row(30, "in_progress")]);
 		await h.loop("A fourth job starts for #30 alongside the others.");
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		await flush();
 		expect(h.requests()).toEqual([[18, 19, 20, 30]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
@@ -2320,6 +2456,8 @@ it("replays outstanding concurrency demand on the first completed loop after rea
 		await flush();
 		expect(h.requests()).toEqual([]);
 		await h.loops(1);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		await flush();
 		expect(h.requests()).toEqual([[1, 2]]);
 		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
@@ -2337,6 +2475,8 @@ it("reconciles a compaction that replaced the live anchor without running two in
 		await h.loops(59);
 		h.respond(() => old.promise);
 		const anchor = await h.loop();
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
 		expect(h.run.mock.calls[0][0].fork.anchorId).toBe(anchor);
 		h.select(h.branch.slice(0, -1));
 		h.respond(() => ({ items: [keep(1)] }));
@@ -2345,11 +2485,133 @@ it("reconciles a compaction that replaced the live anchor without running two in
 		expect(h.requests()).toEqual([[1]]);
 		old.resolve({ items: [keep(1)] });
 		await flush();
+		expect(h.requests()).toEqual([[1]]);
+		await h.turnStart();
+		await flush();
 		expect(h.requests()).toEqual([[1], [1]]);
 		expect(replayAudit(h.branch).reviews.has(1)).toBe(true);
 		expect(h.pi.sendMessage).not.toHaveBeenCalled();
 	} finally {
 		old.resolve({ items: [] });
+		await h.close();
+	}
+});
+
+it("evaluates a terminal loop-30 checkpoint only on the next main start", async () => {
+	vi.useFakeTimers();
+	const h = harness();
+	try {
+		await h.start();
+		h.board([row(1)]);
+		h.respond(() => ({ items: [keep(1)] }));
+		await h.loops(29);
+		const evaluations = h.evaluations.length;
+		const requests = h.requests().length;
+		expect(requests).toBe(0);
+		await h.startWork();
+		// The final reply crosses both the loop-30 grid and the item's work age. Nothing may judge it.
+		await h.work(31);
+		await h.loop("Final answer");
+		await h.settle();
+		await vi.advanceTimersByTimeAsync(60 * MINUTE);
+		expect(h.evaluations).toHaveLength(evaluations);
+		expect(h.requests()).toHaveLength(requests);
+		expect(replayAudit(h.branch).delay).toBeUndefined();
+		expect(vi.getTimerCount()).toBe(0);
+		await h.turnStart();
+		await flush();
+		expect(h.evaluations).toHaveLength(evaluations + 1);
+		expect(h.requests()).toEqual([[1]]);
+	} finally {
+		await h.close();
+	}
+});
+
+it("does not evaluate or dispatch an automatic check from any event except an owned main start", async () => {
+	vi.useFakeTimers();
+	const h = harness();
+	try {
+		await h.start();
+		h.board([row(1)]);
+		h.respond(() => ({ items: [keep(1)] }));
+		await h.loops(29);
+		await h.startWork();
+		await h.work(31);
+		const snapshot = () => ({ evaluations: h.evaluations.length, requests: h.requests().length });
+		const before = snapshot();
+		await h.loop("Usable closed prefix");
+		await h.emit("turn_end", { messageEntryId: h.lastReport(), outcome: "completed" });
+		await h.settle();
+		await h.emit("model_select");
+		await h.emit("session_compact");
+		h.childWork(true);
+		await h.work(1);
+		h.childWork(false);
+		await h.settle();
+		h.board([row(1)]);
+		await flush();
+		await vi.advanceTimersByTimeAsync(10 * MINUTE);
+		expect(snapshot()).toEqual(before);
+		expect(vi.getTimerCount()).toBe(0);
+		await h.turnStart();
+		await flush();
+		expect(h.evaluations).toHaveLength(before.evaluations + 1);
+		expect(h.requests()).toEqual([[1]]);
+		expect(snapshot()).toEqual({ evaluations: before.evaluations + 1, requests: 1 });
+		const navigated = snapshot();
+		await h.emit("session_tree");
+		await flush();
+		expect(snapshot()).toEqual(navigated);
+	} finally {
+		await h.close();
+	}
+});
+
+it("does not check each item when it crosses its own age", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		h.board([row(1), row(2), row(3)]);
+		h.respond((opts) => ({ items: requested(opts).map((id) => keep(id)) }));
+		await h.loops(30);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
+		expect(h.requests()).toEqual([]);
+		await h.loops(1);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
+		expect(replayAudit(h.branch).loops).toBe(31);
+		expect(h.requests()).toEqual([]);
+		await h.loops(29);
+		expect(h.requests()).toEqual([]);
+		await h.turnStart();
+		expect(replayAudit(h.branch).loops).toBe(60);
+		expect(h.requests()).toEqual([[1, 2, 3]]);
+	} finally {
+		await h.close();
+	}
+});
+
+it("does not claim when a turn starts before the new prompt is persisted", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		h.board([row(1)]);
+		h.respond(() => ({ items: [keep(1)] }));
+		await h.loops(59);
+		await h.loop("Closed loop 60");
+		const evaluations = h.evaluations.length;
+		expect(h.requests()).toEqual([]);
+		await h.emit("input", { source: "interactive", text: "Replace the plan" });
+		await h.turnStart();
+		expect(h.evaluations).toHaveLength(evaluations);
+		expect(h.requests()).toEqual([]);
+		await h.human("Replace the plan");
+		await h.turnStart();
+		await flush();
+		expect(h.evaluations).toHaveLength(evaluations + 1);
+		expect(h.requests()).toEqual([[1]]);
+	} finally {
 		await h.close();
 	}
 });

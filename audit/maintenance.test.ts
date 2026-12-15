@@ -5,14 +5,18 @@ import { createActivityDomain, WorkClock } from "./activity.ts";
 import { evidence, makePrompt, parseChoices } from "./decision.ts";
 import {
 	ANSWER_ENTRY,
+	type CheckCursor,
 	CLOCK_ENTRY,
 	collectTargets,
+	dueChecks,
 	dueItems,
+	type History,
 	newActivations,
 	nextCheckpoint,
 	REVIEW_ENTRY,
 	replayAudit,
 	SETTLED_ENTRY,
+	WORK_CHECK_INTERVAL_MS,
 	WORK_LIMIT_MS,
 } from "./history.ts";
 
@@ -27,6 +31,66 @@ const extra = (id: string, customType: string, data: unknown): SessionEntry => (
 const item = (id: number, status: Task["status"] = "pending"): Task => ({ id, status, subject: `Task ${id}` });
 const board = (id: string, tasks: Task[], action = "update") =>
 	extra(id, "rpiv-todo-state", { action, tasks, nextId: tasks.length + 1, params: {} });
+
+function cursor(partial: Partial<CheckCursor> = {}): CheckCursor {
+	return { loops: 0, workMs: 0, omissionLoops: 0, ...partial };
+}
+
+function history(partial: Partial<History> = {}): History {
+	return {
+		loops: 0,
+		workMs: 0,
+		items: new Map(),
+		reviews: new Map(),
+		generation: "initial",
+		activations: new Set(),
+		covered: new Map(),
+		observations: new Map(),
+		hasOpenLoop: false,
+		emptyPeriod: { id: null, loops: 0 },
+		...partial,
+	};
+}
+
+it("derives loop, work and omission checks from handled cursors without recording them", () => {
+	const origin = cursor();
+	expect(dueChecks(history(), 0, origin)).toEqual({ items: false, omission: undefined });
+	expect(dueChecks(history(), 0, origin, true)).toEqual({ items: true, omission: undefined });
+
+	expect(dueChecks(history({ loops: 29 }), 0, origin).items).toBe(false);
+	expect(dueChecks(history({ loops: 30 }), 0, origin).items).toBe(true);
+	expect(dueChecks(history({ loops: 30 }), 0, cursor({ loops: 30 })).items).toBe(false);
+	expect(dueChecks(history({ loops: 60 }), 0, cursor({ loops: 30 })).items).toBe(true);
+	// A resume cursor at 467 does not treat 468 as the absolute grid; 480 does.
+	expect(dueChecks(history({ loops: 468 }), 0, cursor({ loops: 467, omissionLoops: 467 })).items).toBe(false);
+	expect(dueChecks(history({ loops: 480 }), 0, cursor({ loops: 467, omissionLoops: 467 })).items).toBe(true);
+
+	const ten = WORK_CHECK_INTERVAL_MS;
+	expect(dueChecks(history(), ten - 1, origin).items).toBe(false);
+	expect(dueChecks(history(), ten, origin).items).toBe(true);
+	expect(dueChecks(history(), 30 * 60_000 + 1, cursor({ workMs: 30 * 60_000 })).items).toBe(false);
+	expect(dueChecks(history(), 40 * 60_000, cursor({ workMs: 30 * 60_000 })).items).toBe(true);
+	expect(dueChecks(history(), 36 * 60_000, cursor({ workMs: 36 * 60_000 })).items).toBe(false);
+	expect(dueChecks(history(), 40 * 60_000, cursor({ workMs: 36 * 60_000 })).items).toBe(true);
+
+	const empty = (loops: number, start = 0) => history({ loops, emptyPeriod: { id: "empty", loops: start } });
+	expect(dueChecks(empty(9), 0, origin).omission).toBeUndefined();
+	expect(dueChecks(empty(10), 0, origin).omission).toEqual({ id: "empty", loops: 0 });
+	expect(dueChecks(empty(24), 0, cursor({ omissionLoops: 10 })).omission).toBeUndefined();
+	expect(dueChecks(empty(25), 0, cursor({ omissionLoops: 10 })).omission).toEqual({ id: "empty", loops: 0 });
+	expect(dueChecks(empty(39), 0, cursor({ omissionLoops: 25 })).omission).toBeUndefined();
+	expect(dueChecks(empty(40), 0, cursor({ omissionLoops: 25 })).omission).toEqual({ id: "empty", loops: 0 });
+	expect(dueChecks(empty(51, 42), 0, cursor({ loops: 42, omissionLoops: 42 })).omission).toBeUndefined();
+	expect(dueChecks(empty(52, 42), 0, cursor({ loops: 42, omissionLoops: 42 })).omission).toEqual({
+		id: "empty",
+		loops: 42,
+	});
+	expect(dueChecks(history({ loops: 40, emptyPeriod: undefined }), 0, origin).omission).toBeUndefined();
+
+	const frozen = cursor();
+	dueChecks(empty(40), ten, frozen, true);
+	expect(frozen).toEqual(origin);
+});
 
 it("detects distinct new activation identities starting at two active, not unchanged membership", () => {
 	expect(newActivations([], [1])).toEqual([]);

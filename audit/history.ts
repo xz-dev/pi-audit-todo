@@ -353,6 +353,34 @@ export function omissionCheckDue(emptyLoops: number, interval = CHECK_INTERVAL, 
 	return emptyLoops >= 10 && 10 + Math.floor((emptyLoops - 10) / spacing) * spacing > previousEmptyLoops;
 }
 
+/** Interval of the absolute work-time check grid. */
+export const WORK_CHECK_INTERVAL_MS = 10 * 60 * 1000;
+
+/** Branch-local totals at the last automatic check actually handled. They are cursors, not queued requests. */
+export interface CheckCursor {
+	loops: number;
+	workMs: number;
+	omissionLoops: number;
+}
+
+/**
+ * Derives which checks are due at a main start from current totals and handled-check cursors.
+ * It crosses absolute 30-loop and 10-minute grids and the current empty period's 10/25/40/... schedule.
+ * Calling it records nothing; an unhandled check stays due until a later start handles it.
+ */
+export function dueChecks(history: History, workMs: number, cursor: CheckCursor, initial = false) {
+	const items =
+		initial ||
+		nextCheckpoint(cursor.loops) <= history.loops ||
+		nextCheckpoint(cursor.workMs, WORK_CHECK_INTERVAL_MS) <= workMs;
+	const period = history.emptyPeriod;
+	const omission =
+		period && omissionCheckDue(history.loops - period.loops, CHECK_INTERVAL, cursor.omissionLoops - period.loops)
+			? period
+			: undefined;
+	return { items, omission };
+}
+
 export function collectTargets(history: History, workMs: number) {
 	const periodic = new Set(dueItems(history, workMs).map(({ task }) => task.id));
 	const active = activeGroup(history);

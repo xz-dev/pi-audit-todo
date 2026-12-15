@@ -29,14 +29,14 @@ import {
 	type Baseline,
 	CHECK_INTERVAL,
 	CLOCK_ENTRY,
+	type CheckCursor,
 	collectTargets,
 	DELAY_ENTRY,
 	dependencyRevisions,
+	dueChecks,
 	type EmptyPeriod,
 	type History,
-	nextCheckpoint,
 	type Observation,
-	omissionCheckDue,
 	ordinaryLoop,
 	REVIEW_ENTRY,
 	type Reviewed,
@@ -46,7 +46,6 @@ import {
 
 const RECEIPT = "pi-audit-todo";
 const PROGRESS_KEY = "pi-audit-todo:progress";
-const WORK_CHECK_INTERVAL_MS = 10 * 60_000;
 const RETRY_WORK_MS = 60_000;
 const WHOLE_ATTEMPT_LIMIT = 3;
 const domain = createActivityDomain();
@@ -59,6 +58,8 @@ export interface AuditOptions {
 	run?: typeof runPrivateInquiry<AuditDecision>;
 	now?: () => number;
 	activity?: ReturnType<typeof createActivityDomain>;
+	/** Test seam: observes each automatic eligibility evaluation, which happens only at an owned main turn start. */
+	onEvaluate?: (evaluation: { loops: number; workMs: number; items: boolean; omission: boolean }) => void;
 }
 
 interface ClaimedInquiry {
@@ -76,6 +77,15 @@ interface ClaimedInquiry {
 	model: string;
 	ctx: ExtensionContext;
 	abort: AbortController;
+	/** Check cursors before admission, restored when the admitted check failed or was cancelled unexamined. */
+	restore?: Schedule;
+}
+
+/** Branch-local cursors of handled checks, plus whether the initial check is still owed. */
+interface Schedule extends CheckCursor {
+	initial?: "loop" | "start";
+	/** An admitted item check ended without examining the work: failure, cancellation or a replaced prefix. */
+	unexamined?: boolean;
 }
 
 function sameEmptyPeriod(period: EmptyPeriod, current: EmptyPeriod | undefined): boolean {
@@ -159,7 +169,6 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	let ctx: ExtensionContext | undefined;
 	let clock = new WorkClock(0, options.now);
 	let lastPersisted = 0;
-	let deadline: ReturnType<typeof setTimeout> | undefined;
 	let stopActivity: (() => void) | undefined;
 	let runtime: Promise<PrivateRuntime> | undefined;
 	let running: ClaimedInquiry | undefined;
@@ -170,15 +179,13 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		tick?: ReturnType<typeof setInterval>;
 		abort: () => void;
 	} | undefined;
-	// Only checks open admission. While it is open, replay supplies the accumulating live target set.
-	let pending = false;
-	let pendingOmission: EmptyPeriod | undefined;
-	let lastOmissionLoop: number;
+	// Automatic checks are derived from branch totals at an owned main turn start; nothing is queued between starts.
+	let schedule: Schedule = { loops: 0, workMs: 0, omissionLoops: 0 };
+	// Accounting fact from turn_end: an ordinary main loop completed live since this attachment.
+	let completedSinceAttach = false;
+	// Human input invalidated the current authority and its message has not reached the branch yet.
+	let awaitingInput = false;
 	let generation: string;
-	let nextLoop: number;
-	let startupAfterLoop: number | undefined;
-	let nextWork: number;
-	let foregroundTurn = false;
 	let localDelay: Baseline | undefined;
 	const retired = () => root !== token || !ctx;
 	const history = () => replayAudit(ctx?.sessionManager.getBranch() ?? []);
@@ -273,17 +280,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		return acquiring;
 	}
 
-	function disarm() {
-		clearTimeout(deadline);
-		deadline = undefined;
-	}
-
 	function revoke() {
-		disarm();
-		// A crossed checkpoint may still be waiting for its timer callback when the turn aborts.
-		nextWork = nextCheckpoint(clock.at(), WORK_CHECK_INTERVAL_MS);
-		pending = false;
-		pendingOmission = undefined;
 		running?.abort.abort();
 	}
 
@@ -299,9 +296,10 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		);
 	}
 
-	function defer(h: History) {
+	/** Records a failure or cancellation baseline. The unexamined check stays due for a later permitted start. */
+	function defer(h: History, job?: ClaimedInquiry) {
+		if (job?.restore && running === job) schedule = { ...job.restore, unexamined: true };
 		localDelay = { loops: h.loops, workMs: clock.at() };
-		pending = true;
 		checkpoint();
 		try {
 			pi.appendEntry(DELAY_ENTRY, { generation: h.generation, ...localDelay });
@@ -310,7 +308,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		}
 	}
 
-	function settle(job: ClaimedInquiry, decision: AuditDecision, answered: Map<number, Observation>) {
+	function settle(job: ClaimedInquiry, decision: AuditDecision) {
 		const { sourceOrder } = job;
 		const snapshot = history();
 		if (!current(job, snapshot)) return;
@@ -345,7 +343,6 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			const { reason } = choice;
 			if (choice.kind === "unverified") {
 				const question = job.questions.get(choice.id)!;
-				answered.set(choice.id, question);
 				observations.push(question);
 				lines.push(`#${choice.id} unverified: ${reason}`);
 				const targets = before.task.status === "in_progress" ? verifyProgress : verifyFacts;
@@ -363,7 +360,6 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				}
 				accepted.set(choice.id, reason);
 				handled.add(choice.id);
-				answered.set(choice.id, job.questions.get(choice.id)!);
 				continue;
 			}
 			try {
@@ -381,10 +377,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					},
 					checkpoint,
 				);
-				if (passed) {
-					handled.add(choice.id);
-					answered.set(choice.id, job.questions.get(choice.id)!);
-				}
+				if (passed) handled.add(choice.id);
 				if (!passed || passed.op.kind === "error" || (passed.op.kind === "update" && !passed.op.changed)) {
 					notices.push(`#${choice.id} not changed: board rejected the proposed operation or it had no effect.`);
 					continue;
@@ -556,50 +549,52 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 
 	async function reflect(job: ClaimedInquiry) {
 		let handedOff = false;
-		const answered = new Map<number, Observation>();
 		try {
 			if (!current(job)) return;
 			const result = await inquire(job);
 			if (!current(job) || result.kind === "cancelled") return;
 			if (result.kind === "decision") {
 				handedOff = true;
-				settle(job, result.decision, answered);
+				settle(job, result.decision);
 			} else {
-				defer(history());
+				defer(history(), job);
 				notify(failureNotice(result), "warning");
 			}
 		} catch {
 			if (!current(job)) return;
-			if (!handedOff) defer(history());
+			if (!handedOff) defer(history(), job);
 			notify("TODO audit could not finish processing; check the persisted board before retrying.", "warning");
 		} finally {
 			clearProgress(job);
-			running = undefined;
-			opportunity(false, answered);
+			// Completion only releases the slot. The next owned main start decides whether to check again.
+			if (running === job) running = undefined;
 		}
 	}
 
-	function claim(h: History, workMs: number, answered?: ReadonlyMap<number, Observation>) {
-		if (!ctx?.model) return;
-		const { periodic, concurrent, group } = pending
+	/** Builds at most one private inquiry from the current facts; it never queues a decision for later. */
+	function claim(
+		h: History,
+		workMs: number,
+		items: boolean,
+		emptyPeriod: EmptyPeriod | undefined,
+	): "blocked" | "handled" | ClaimedInquiry {
+		if (!ctx?.model) return "blocked";
+		const { periodic, concurrent, group } = items
 			? collectTargets(h, workMs)
 			: { periodic: new Set<number>(), concurrent: new Set<number>(), group: [] };
 		const ids = [...new Set([...periodic, ...concurrent])].sort((a, b) => a - b);
-		if (!ids.length && !pendingOmission) {
-			// A pending check can find newly eligible work once the in-flight loop actually completes.
-			pending = h.hasOpenLoop;
-			return;
-		}
-		if (!h.closedAnchor) return;
+		// An open loop can still make work due when it closes; do not spend the check before then.
+		if (!ids.length && !emptyPeriod) return h.hasOpenLoop ? "blocked" : "handled";
+		if (!h.closedAnchor) return "blocked";
 		let anchor: string;
 		try {
 			anchor = captureAnchor(ctx.sessionManager, h.closedAnchor);
 		} catch {
-			return;
+			return "blocked";
 		}
 		const branch = ctx.sessionManager.getBranch();
 		const anchorIndex = branch.findIndex((entry) => entry.id === anchor);
-		if (anchorIndex === -1) return;
+		if (anchorIndex === -1) return "blocked";
 		const prefix = anchorIndex === branch.length - 1 ? branch : branch.slice(0, anchorIndex + 1);
 		if (prefix !== branch) {
 			const anchored = replayAudit(prefix);
@@ -609,14 +604,14 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				anchored.generation !== h.generation ||
 				anchored.user !== h.user ||
 				anchored.items.size !== h.items.size ||
-				(pendingOmission && !sameEmptyPeriod(pendingOmission, anchored.emptyPeriod)) ||
+				(emptyPeriod && !sameEmptyPeriod(emptyPeriod, anchored.emptyPeriod)) ||
 				[...h.items].some(([id, item]) => {
 					const frozen = anchored.items.get(id);
 					return frozen?.revision !== item.revision || frozen.activeCutoff !== item.activeCutoff;
 				}) ||
 				evidence(branch.slice(anchorIndex + 1)).size > 0
 			)
-				return;
+				return "blocked";
 		}
 		const refs = evidence(prefix);
 		const sourceOrder = new Map(prefix.map((entry, index) => [entry.id, index]));
@@ -634,14 +629,9 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				after,
 				frontier: frontier && isAfter(sourceOrder, frontier, after) ? frontier : null,
 			};
-			const key = JSON.stringify(question);
-			if (key !== JSON.stringify(h.observations.get(id)) && key !== JSON.stringify(answered?.get(id)))
-				questions.set(id, question);
+			if (JSON.stringify(question) !== JSON.stringify(h.observations.get(id))) questions.set(id, question);
 		}
-		pending = false;
-		const emptyPeriod = pendingOmission;
-		pendingOmission = undefined;
-		if (!questions.size && !emptyPeriod) return;
+		if (!questions.size && !emptyPeriod) return "handled";
 		const selected = [...questions.keys()];
 		const job: ClaimedInquiry = {
 			ids: selected,
@@ -659,80 +649,71 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			abort: new AbortController(),
 			model: `${ctx.model.provider}/${ctx.model.id}:${pi.getThinkingLevel()}`,
 		};
-		running = job;
-		void reflect(job);
+		return job;
 	}
 
-	function arm(h: History, workMs: number) {
-		disarm();
-		if (!clock.busy) return;
-		let next = nextWork;
-		const delay = localDelay ?? h.delay;
-		if ((pending || pendingOmission) && delay && h.loops - delay.loops < CHECK_INTERVAL && delay.workMs + RETRY_WORK_MS > workMs)
-			next = Math.min(next, delay.workMs + RETRY_WORK_MS);
-		deadline = setTimeout(
-			() => {
-				if (retired()) return;
-				checkpoint();
-				opportunity();
-			},
-			Math.max(1, next - workMs),
-		);
-		deadline.unref?.();
-	}
-
-	function opportunity(check: boolean | "explicit" = false, answered?: ReadonlyMap<number, Observation>) {
-		if (retired()) return;
+	/** Keeps cancellation and stale-job checks live without evaluating or admitting automatic work. */
+	function reconcile(h = history()): boolean {
+		if (retired()) return false;
 		if (disabled()) {
 			revoke();
-			return;
+			return false;
 		}
-		const h = history();
 		if (h.generation !== generation) {
 			generation = h.generation;
-			pending = false;
 			localDelay = undefined;
-			disarm();
 		}
 		if (running && !running.abort.signal.aborted && !current(running, h)) {
 			// A replaced prefix can be rechecked on the same authorized branch, but not after clear or new input.
-			if (running.history.generation === h.generation && running.history.user === h.user) pending = true;
+			if (running.restore && running.history.generation === h.generation && running.history.user === h.user)
+				schedule = { ...running.restore, unexamined: true };
 			running.abort.abort();
 		}
-		if (pendingOmission && !sameEmptyPeriod(pendingOmission, h.emptyPeriod)) pendingOmission = undefined;
+		return true;
+	}
+
+	/**
+	 * The only admission path. Automatic checks run at an owned ordinary main turn start and an explicit
+	 * /todo-audit checks immediately. Either consumes crossed checkpoints only when the check was handled.
+	 */
+	function check(explicit: boolean): "blocked" | "handled" | "admitted" | undefined {
+		const h = history();
+		if (!reconcile(h)) return;
 		const workMs = clock.at();
-		if (workMs >= nextWork) {
-			nextWork = nextCheckpoint(workMs, WORK_CHECK_INTERVAL_MS);
-			pending = true;
-		}
-		if (check) pending = true;
+		const initial = schedule.initial === "start" || (schedule.initial === "loop" && completedSinceAttach);
+		const due = dueChecks(h, workMs, schedule, initial);
+		if (!explicit) options.onEvaluate?.({ loops: h.loops, workMs, items: due.items, omission: !!due.omission });
+		const items = explicit || due.items || !!schedule.unexamined;
+		if ((!items && !due.omission) || running) return;
 		const delay = localDelay ?? h.delay;
-		if (
-			(pending || pendingOmission) &&
-			(!foregroundTurn || check === "explicit") &&
-			!running &&
-			(!delay || h.loops - delay.loops >= CHECK_INTERVAL || workMs - delay.workMs >= RETRY_WORK_MS)
-		)
-			claim(h, workMs, answered);
-		arm(h, workMs);
+		if (delay && h.loops - delay.loops < CHECK_INTERVAL && workMs - delay.workMs < RETRY_WORK_MS) return;
+		const before: Schedule = { ...schedule };
+		const outcome = claim(h, workMs, items, due.omission);
+		if (outcome === "blocked") return outcome;
+		if (items) schedule = { ...schedule, loops: h.loops, workMs, initial: undefined, unexamined: undefined };
+		if (due.omission) schedule = { ...schedule, omissionLoops: h.loops };
+		if (outcome === "handled") return outcome;
+		outcome.restore = before;
+		running = outcome;
+		// Reserve before returning to the parent, but never wait for the private answer.
+		void reflect(outcome);
+		return "admitted";
 	}
 
 	function reset(branch: ExtensionContext, attaching: boolean) {
 		revoke();
 		ctx = branch;
 		localDelay = undefined;
+		awaitingInput = false;
 		const h = history();
 		generation = h.generation;
-		nextLoop = nextCheckpoint(h.loops);
-		nextWork = nextCheckpoint(h.workMs, WORK_CHECK_INTERVAL_MS);
-		if (attaching) foregroundTurn = false;
-		lastOmissionLoop = h.loops;
-		if (attaching || startupAfterLoop !== undefined) startupAfterLoop = h.loops;
+		if (attaching) completedSinceAttach = false;
+		// Attachment waits for a newly completed loop; navigation checks the selected branch at its next start.
+		schedule = { loops: h.loops, workMs: h.workMs, omissionLoops: h.loops, initial: attaching ? "loop" : "start" };
 		clock = new WorkClock(h.workMs, options.now);
 		lastPersisted = h.workMs;
 		clock.setBusy(activity.busy);
 		if (!h.settled && h.items.size) pi.appendEntry(SETTLED_ENTRY, { generation: h.generation, ids: activeIds(h) });
-		opportunity(attaching ? false : "explicit");
 	}
 
 	function observe(from: ExtensionContext) {
@@ -752,8 +733,9 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			reset(from, true);
 			stopActivity = activity.subscribe((busy) => {
 				clock.setBusy(busy);
+				// Activity only accrues work. It never evaluates or dispatches an automatic check.
 				if (!busy) checkpoint();
-				opportunity();
+				reconcile();
 			});
 		}
 		void activity
@@ -767,40 +749,46 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		observe(from);
 	});
 	const owns = (from: ExtensionContext) => !retired() && sid(from) === sid(ctx!);
+	/** Revokes in-flight authority and blocks claims until the new input reaches the branch. */
+	function invalidate() {
+		revoke();
+		awaitingInput = true;
+	}
+	const human = (message: { role: string }) => message.role === "user" && !("source" in message && message.source === "extension");
 	pi.on("agent_start", (_event, from) => observe(from));
 	pi.on("turn_start", (_event, from) => {
-		// Generation precedes any open tool record, and observe can synchronously trigger a check.
-		if (owns(from)) foregroundTurn = true;
 		observe(from);
-		if (owns(from)) opportunity();
+		if (!owns(from)) return;
+		ctx = from;
+		// Pi can start a turn before the prompt's message events. Do not claim on the replaced authority.
+		if (awaitingInput) reconcile();
+		else check(false);
 	});
 	pi.on("agent_settled", (event, from) => {
-		if (owns(from)) {
-			if (event.aborted) revoke();
-			foregroundTurn = false;
-		}
+		if (owns(from) && event.aborted) revoke();
+		// Settlement delivered or dropped every queued input of this run.
+		if (owns(from)) awaitingInput = false;
 		observe(from);
-		if (owns(from) && !event.aborted) opportunity();
+		if (owns(from) && !event.aborted) reconcile();
 	});
 	pi.on("model_select", (_event, from) => {
 		if (!owns(from)) return;
 		ctx = from;
-		opportunity();
+		reconcile();
 	});
 	pi.on("input", (event, from) => {
 		// A queued human steer may arrive before its user message is persisted.
-		if (owns(from) && event.source !== "extension") revoke();
+		if (owns(from) && event.source !== "extension") invalidate();
 	});
 	pi.on("message_start", (event, from) => {
-		if (
-			!owns(from) ||
-			event.message.role !== "user" ||
-			("source" in event.message && event.message.source === "extension")
-		)
-			return;
-		revoke();
+		if (owns(from) && human(event.message)) invalidate();
+	});
+	pi.on("message_end", (event, from) => {
+		// Pi persists the message right after this event, before any later turn start.
+		if (owns(from) && human(event.message)) awaitingInput = false;
 	});
 	pi.on("turn_end", (event, from) => {
+		// Turn end only accounts for completed work and settled board facts, or revokes authority.
 		if (!owns(from) || disabled()) {
 			observe(from);
 			return;
@@ -823,18 +811,8 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		if (h.settled?.generation !== h.generation || !sameIds(h.settled.ids, active)) {
 			pi.appendEntry(SETTLED_ENTRY, { generation: h.generation, ids: active, track: true });
 		}
-		const reached = h.loops >= nextLoop;
-		if (reached) nextLoop = nextCheckpoint(h.loops);
-		const startup = event.outcome === "completed" && startupAfterLoop !== undefined && h.loops > startupAfterLoop;
-		if (startup) startupAfterLoop = undefined;
-		const period = h.emptyPeriod;
-		if (event.outcome === "completed" && h.loops > lastOmissionLoop) {
-			if (period && omissionCheckDue(h.loops - period.loops, CHECK_INTERVAL, lastOmissionLoop - period.loops))
-				pendingOmission = period;
-			lastOmissionLoop = h.loops;
-		}
-		if (event.outcome === "completed") foregroundTurn = false;
-		opportunity(startup || (reached && h.loops % CHECK_INTERVAL === 0));
+		if (event.outcome === "completed") completedSinceAttach = true;
+		reconcile();
 		observe(from);
 	});
 	pi.on("session_tree", (_event, from) => {
@@ -844,7 +822,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		if (!retired() && sid(from) === sid(ctx!)) {
 			ctx = from;
 			checkpoint();
-			opportunity();
+			reconcile();
 		}
 	});
 	pi.on("session_shutdown", (_event, from) => {
@@ -855,7 +833,6 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			checkpoint();
 			root = undefined;
 			ctx = undefined;
-			startupAfterLoop = undefined;
 			revoke();
 			stopActivity?.();
 			stopActivity = undefined;
@@ -870,10 +847,15 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	pi.registerCommand("cancel-todo-audit", {
 		description: "Cancel background TODO audits for this session without stopping the agent",
 		handler: async (_args, from) => {
-			if (!owns(from) || disabled() || (!pending && !pendingOmission && (!running || running.abort.signal.aborted))) return;
+			if (!owns(from) || disabled()) return;
+			const h = history();
+			const job = running && !running.abort.signal.aborted ? running : undefined;
+			const initial = schedule.initial === "start" || (schedule.initial === "loop" && completedSinceAttach);
+			const due = dueChecks(h, clock.at(), schedule, initial);
+			if (!job && !due.items && !due.omission && !schedule.unexamined) return;
+			// Cancellation keeps the unexamined check due behind the existing backoff; it launches nothing.
+			defer(h, job);
 			revoke();
-			defer(history());
-			opportunity();
 			from.ui.notify("Cancelled this session’s background TODO reviews.", "info");
 		},
 	});
@@ -894,16 +876,18 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			}
 			if (!retired() && sid(from) === sid(ctx!)) {
 				ctx = from;
-				opportunity("explicit");
+				// A blocked explicit check is not retained for later; the operator can repeat it.
+				if (check(true) === "blocked")
+					notify("TODO audit: a check cannot start yet; run /todo-audit again.", "info");
 			}
 		},
 	});
 	return (id: string) => {
 		if (retired() || sid(ctx!) !== id) return;
 		checkpoint();
-		// The owner writes the canonical board synchronously after this callback.
+		// The owner writes the canonical board synchronously after this callback; board writes never dispatch.
 		queueMicrotask(() => {
-			if (!retired() && sid(ctx!) === id) opportunity();
+			if (!retired() && sid(ctx!) === id) reconcile();
 		});
 	};
 }
