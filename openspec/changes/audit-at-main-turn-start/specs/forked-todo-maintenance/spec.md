@@ -16,7 +16,7 @@ The plugin SHALL record the settled `in_progress` identities on the selected bra
 - **THEN** that event alone causes no concurrency inquiry; independent periodic demand is still considered.
 
 ### Requirement: Private decisions and bounded authority
-The review SHALL inherit the effective source context of the originating main session and operate privately without interrupting ordinary work. It SHALL return item-level, evidence-backed KEEP decisions, specific proposed board operations, or an explicit unverified outcome when neither is justified. When the evidence establishes that no work on an active item is underway and it has been put aside or is waiting, the reviewer SHALL propose returning it to `pending`, recording a known tracked prerequisite or otherwise the known resumption condition. The parent SHALL apply only operations that pass existing write guards. Count, age or the child model's opinion alone SHALL NOT authorize completion, cancellation, scope expansion or task execution. A private child SHALL NOT create split tasks, mutate the parent directly, delegate execution, or publish its transcript as a result.
+The review SHALL inherit the originating main session's source context and work privately without interrupting ordinary work. It SHALL return an evidence-backed KEEP, a specific proposed board operation, or unverified when neither is justified. If an active item is waiting, the reviewer SHALL propose pending and the known prerequisite or resumption condition.
 
 #### Scenario: New activity exposes a forgotten old task
 - **WHEN** a second task starts and the parent's record shows the older active task has stopped until tracked prerequisite #4 finishes
@@ -36,17 +36,7 @@ The review SHALL inherit the effective source context of the originating main se
 - **THEN** the receipt identifies the parts needing separation for the main agent, without creating tasks, marking the whole item paused or complete, or renewing the unsplit item as fully active.
 
 ### Requirement: Guard authoritative writeback and publish actual outcomes
-Only the owning parent plugin SHALL apply a validated decision through the real parent TODO board. Before mutation it SHALL check session/branch, target and related revisions, scope, and TODO operation invariants. It SHALL avoid overwriting newer conflicting changes, reject late or duplicate result authority, and keep failed or unverified operations distinct from committed changes.
-
-The owner SHALL record each accepted KEEP reason with its branch-local review for the corresponding item revision, not in a message to the main agent. A successful review containing only accepted keeps and no applicable omission SHALL produce no receipt, visible or hidden. Stored KEEP reasons SHALL NOT become original evidence or require rewriting historical reviews or receipts.
-
-For manual and automatic reviews, the owner SHALL route each outcome independently:
-
-- The TUI alone SHALL report skips caused by a newer board, active group or dependency revision, evidence already covered by a newer review, rejected or ineffective operations known to have made no change, and failures to record a review checkpoint. A checkpoint failure SHALL remain visible to the operator even if every decision was KEEP.
-- For actual changes, reviewer findings of insufficient evidence or a needed split, writes whose effect is uncertain, or an applicable omission reminder, the owner SHALL send one concise, visible, plugin-attributed receipt to the original agent's context. It SHALL include only these outcomes, without repeating them in the TUI-only notice.
-- With no agent-facing outcomes, the owner SHALL send no context message or wake, including hidden messages, standalone headings or disclaimers. An unavailable or failing UI SHALL NOT cause fallback to model context, suppress an independent agent receipt, change the board or restart the review.
-
-The owner SHALL deliver a current nonempty receipt once when the result is ready. It SHALL steer a busy main agent at the native delivery boundary or start one ordinary turn with that receipt if main is idle. It SHALL NOT wait for user input, send a separate wake, claim user authorization or instruct the agent to repeat applied operations. A receipt SHALL NOT count as original evidence, rearm a consumed check or trigger another delivery on replay. Failed, cancelled, stale and duplicate results SHALL NOT request a continuation.
+Only the owning parent plugin SHALL apply a validated decision on the real parent TODO board after checking session, branch, revisions, scope, and TODO invariants. It SHALL reject stale, conflicting, and duplicate authority. The owner SHALL route each outcome independently and SHALL deliver at most one current nonempty receipt, steering a busy main agent or waking an idle one once.
 
 #### Scenario: Live board, replay and context agree
 - **WHEN** a validated update changes task #7 to pending and adds dependency #4 while #9 is kept for a stated reason
@@ -64,7 +54,7 @@ The owner SHALL deliver a current nonempty receipt once when the result is ready
 #### Scenario: All eight decisions are accepted keeps
 - **WHEN** the single review of eight overdue items accepts eight KEEP decisions and records them successfully
 - **THEN** all eight reasons and accepted baselines are recorded internally, without a board mutation, context message, visible receipt or wake
-- **AND** replay preserves the baselines and any active evidence cutoffs, accepts older reviews without reasons and does not resend old receipts.
+- **AND** replay preserves the baselines and any active evidence cutoffs, accepts older reviews without reasons, does not resend old receipts, and does not treat stored KEEP reasons as original evidence or rewrite historical reviews or receipts.
 
 #### Scenario: Mixed maintenance and other findings
 - **WHEN** #9 is returned from `in_progress` to `pending` with an updated description, #10 and #11 are kept, and #18 is skipped because its dependency changed
@@ -88,7 +78,8 @@ The owner SHALL deliver a current nonempty receipt once when the result is ready
 
 #### Scenario: Omission reminder survives unavailable notifications
 - **WHEN** a current review has a valid omission reminder and a TUI-only diagnostic, but the UI is absent or fails to display the notice
-- **THEN** the agent receives the reminder once without the diagnostic, with one wake if idle, and resuming with the same evidence does not repeat it.
+- **THEN** the agent receives the reminder once without the diagnostic, with one wake if idle, and resuming with the same evidence does not repeat it
+- **AND** the UI failure does not copy the diagnostic into model context, suppress or duplicate the receipt, change the board, or restart the review.
 
 #### Scenario: A busy parent receives a receipt
 - **WHEN** a current finding is ready while the parent is executing a tool batch
@@ -98,15 +89,10 @@ The owner SHALL deliver a current nonempty receipt once when the result is ready
 - **GIVEN** a private review was admitted at an earlier start and main has since become idle
 - **WHEN** its valid reportable result arrives without further user input
 - **THEN** one ordinary main request receives the receipt
-- **AND** neither a duplicate callback nor the resulting turn start reopens that same audit solely because the receipt arrived.
+- **AND** neither a duplicate callback nor the resulting turn start reopens that same audit solely because the receipt arrived, and the receipt does not wait for user input, claim user authorization, or ask the agent to repeat an applied operation.
 
 ### Requirement: Scope follow-up requests to the reported outcomes
 For both automatic and manual reviews, the owner SHALL tell the main agent which changes already took effect and which findings require action. The receipt SHALL assign instructions to the relevant items by outcome, not by review trigger. It SHALL give shared instructions once per group of affected items and state once that the audit grants no new authority. A continuation for the receipt SHALL NOT deny that follow-up is requested or expand the user's instructions.
-
-- For an applied change, the receipt SHALL report the actual change and its reason as already applied, without requesting that operation again.
-- For an `unverified` finding, the receipt SHALL identify the uncertainty and ask the agent to verify the facts before correcting the board. Missing evidence alone SHALL NOT be treated as proof of inactivity, completion or a reason to restart work.
-- For unverified active work, the receipt SHALL ask the agent to continue outstanding work that the user still authorizes and that can proceed. It SHALL direct the agent to keep only work actually underway `in_progress`, record paused work as `pending` with a known prerequisite or resumption condition, and separate active and deferred portions when necessary without losing scope.
-- For a write with an uncertain effect, the receipt SHALL ask the agent to check the persisted board before retrying. It SHALL limit any retry to a change that is still missing and valid.
 
 #### Scenario: Two tasks lack evidence of parallel activity
 - **WHEN** a combined maintenance and parallel review cannot establish current activity for #42 and #43
@@ -120,7 +106,7 @@ For both automatic and manual reviews, the owner SHALL tell the main agent which
 
 #### Scenario: A pending item has an uncertain prerequisite
 - **WHEN** a periodic review cannot verify why a pending task is waiting
-- **THEN** the receipt asks the agent to check the missing fact without instructing it to start the task solely because evidence is missing.
+- **THEN** the receipt asks the agent to check the missing fact without instructing it to start the task solely because evidence is missing. Missing evidence is not proof of inactivity, completion, or a reason to restart work.
 
 #### Scenario: Applied changes need no repetition
 - **WHEN** a manual review only changes #9 from `in_progress` to `pending` because it depends on #4
@@ -133,15 +119,7 @@ For both automatic and manual reviews, the owner SHALL tell the main agent which
 - **AND** it states the authority boundary once, omits #12 and #13, and requests only one continuation.
 
 ### Requirement: Check on attachment, absolute loop checkpoints and independent work deadlines
-Only a real ordinary `turn_start` of the owning main agent SHALL evaluate automatic audit eligibility and admit a new automatic inquiry. This includes a next turn following tools without another user prompt. The owner SHALL use completed ordinary loops, current accrued work, the latest settled board and a closed replayable source. It SHALL NOT count the starting turn, create a turn to perform a check or wait for the private answer before allowing main work to proceed.
-
-`turn_end` SHALL only account for completed work and settled board facts or invalidate authority. Neither turn end, agent end, settlement, attachment, navigation, timer, activity or child updates, model selection, board writes, compaction nor inquiry cleanup SHALL evaluate automatic triggers, retain a decision to run later or start a new automatic inquiry. This restriction SHALL NOT block cancellation, result delivery, bounded recovery of an admitted inquiry or an explicit `/todo-audit`.
-
-After startup or resume the initial check SHALL occur at the first main start observing a newly completed ordinary main loop since attachment. Replayed history, aborted, failed and still-open loops SHALL NOT satisfy this condition. Explicit branch navigation SHALL rebind the accounting scope without launching work; the selected branch is checked at its next authorized main start.
-
-At each such start the owner SHALL check for crossed positive multiples of **30 completed ordinary main loops** and independently **10 minutes of accrued ordinary work** on the selected branch. Both grids use absolute totals, not time since dispatch or item age. Main and participating child work count once when overlapping; idle, downtime and private audit work do not count. Resume SHALL NOT reset either grid or replay historical checks.
-
-Either grid SHALL consider all currently eligible item questions regardless of which limit made them due. Coincident checks, including the initial check, SHALL produce one collection. An omission-only opportunity SHALL NOT advance item checks early or vice versa. No eligible question means no inquiry. A blocked check SHALL be reconsidered from current facts only at a later authorized start, without retaining a trigger, a job or a frozen list of items. A handled checkpoint SHALL NOT be spent twice. Manual checks share eligibility, reservations, backoff and deduplication without making omissions due early.
+Only an owning main agent's real ordinary turn_start, including a tool-driven next turn, SHALL evaluate and admit a new automatic inquiry. It SHALL use the closed completed-work prefix and SHALL NOT count the starting turn, open a turn just to check, or await it. Non-start events, including turn_end, SHALL only record facts or invalidate authority. They SHALL NOT evaluate, retain, or dispatch an automatic check, and SHALL NOT block cancellation, delivery, bounded recovery, or /todo-audit.
 
 #### Scenario: No startup audit while idle or after an aborted first loop
 - **WHEN** the owner attaches with eligible work but no new complete ordinary main loop
@@ -215,8 +193,19 @@ Either grid SHALL consider all currently eligible item questions regardless of w
 - **WHEN** the owner aborts, cancels, changes branch, clears the board or receives new human input before a check can launch
 - **THEN** no old decision survives or dispatches on the interrupted turn's authority. Later checks use the current authorized branch and existing cancellation backoff.
 
+#### Scenario: Absolute grids are handled once
+- **WHEN** an authorized start observes completed loops and accrued ordinary work on the selected branch
+- **THEN** it checks crossed positive multiples of 30 completed ordinary loops and of 10 minutes of accrued work, using absolute totals rather than time since dispatch or item age
+- **AND** overlapping main and child work counts once, while idle time, downtime, and private audit work do not, and resume does not reset either grid or replay a handled checkpoint
+- **AND** either grid collects every currently eligible item question in one coincident collection, and a blocked check is reconsidered only from current facts at a later start, with no retained trigger, job, or frozen item list.
+
+#### Scenario: An omission-only opportunity does not move item maintenance
+- **WHEN** the only due automatic question at a start is an omission, or the only due question is an item check
+- **THEN** the omission does not advance the item checkpoint and the item check does not make an omission due
+- **AND** no eligible question produces no inquiry, and a manual check shares eligibility, reservations, backoff, and deduplication without making an omission due early.
+
 ### Requirement: Accumulate one unsplit question per dispatch
-The owner SHALL derive the union of all still-applicable questions from live branch facts at the first permitted main start or explicit check. It SHALL combine missed opportunities into **one** private inquiry, with one result requested per ID. It SHALL NOT queue automatic decisions or historical invocation snapshots, split the union into count-limited calls, or run two logical inquiries at once. A valid decision SHALL produce at most one parent receipt reporting actual item-level outcomes. Bounded corrective answers and whole attempts of the same logical inquiry are not independent batches.
+The owner SHALL derive the union of still-applicable questions from live facts at the first permitted main start or explicit check, and SHALL ask once per ID in one private inquiry. It SHALL NOT queue automatic decisions or snapshots, split that union, or run two logical inquiries at once. A valid decision SHALL produce at most one parent receipt of actual outcomes. Bounded retries of the same inquiry are not new batches.
 
 #### Scenario: Missed windows accumulate items, not jobs
 - **WHEN** #2 and #3 qualify at loop 30, #4 qualifies at 60, and the first start with a usable prefix observes 67 completed loops
@@ -239,12 +228,12 @@ The owner SHALL derive the union of all still-applicable questions from live bra
 - **THEN** no stale request gains writeback or publication authority. Reconcile remaining demand from the authorized current branch; do not drain a cancelled queue into it. An independently due terminal revision is not dropped just because it stopped being active.
 
 ### Requirement: Check for omissions during continuous empty-board periods
-The owner SHALL treat a board as empty for omission checks exactly when it has no `pending` or `in_progress` items, regardless of completed or deleted history. The empty period starts at branch origin if no work has been tracked, or at the boundary where the last unfinished item leaves the board. Only at an ordinary main start SHALL the owner test whether 10 subsequent ordinary main loops have completed or another half of the normal loop checkpoint interval has elapsed since that first boundary. The schedule is relative to the continuous empty period, not absolute branch checkpoints. Only completed ordinary main loops advance it. Any pending or in-progress item ends the period; there SHALL be no special first check on a nonempty board. Resume SHALL preserve the selected branch's progress without replaying missed checks or restarting the wait.
+The owner SHALL treat a board as empty for omission checks exactly when it has no pending or in_progress items. Only at an ordinary main start SHALL the owner apply that continuous empty period's 10-loop boundary and later half-interval schedule. Only completed ordinary main loops advance it. A pending or in-progress item ends the period, and resume SHALL NOT replay missed checks or restart the wait.
 
 #### Scenario: New conversation never creates an item
 - **WHEN** a new conversation remains empty with a normal interval of 30 loops
 - **THEN** omission checks occur at starts observing 10, 25, 40 and 55 completed loops, not 1, 9 or merely 30
-- **AND** with the normal interval changed to 60, the same schedule is 10, 40 and 70 completed loops.
+- **AND** with the normal interval changed to 60, the same schedule is 10, 40 and 70 completed loops. Completed or deleted rows do not make the board nonempty. The period starts at branch origin when nothing was tracked, and it is not an absolute branch checkpoint.
 
 #### Scenario: Refilling and draining the board
 - **WHEN** a pending item exists at loop 10 and the last unfinished item becomes completed at the end of loop 42
@@ -260,12 +249,12 @@ The owner SHALL treat a board as empty for omission checks exactly when it has n
 - **THEN** one private inquiry covers both questions. An empty board alone neither settles that revision nor authorizes an item mutation.
 
 ### Requirement: Remind the main agent only about evidenced omissions
-A due omission check SHALL assess whether the originating conversation establishes concrete unfinished work worth tracking. On a verified omission, the owner SHALL include an extension-attributed reminder identifying the missing work in the single agent receipt. It SHALL ask the agent to add the missing TODO and to continue that work if the user's existing instructions still authorize it and it can proceed. If the work is blocked, the reminder SHALL ask the agent to track it as pending with the known prerequisite or resumption condition. Delivery SHALL steer busy main or wake idle main once. The omission result itself SHALL NOT create or modify any TODO, execute the work or grant new authority. If nothing actionable remains, evidence is insufficient, the same omission has already been reported on the same evidence, or the result no longer applies to the current empty period, the owner SHALL send no omission reminder or wake for it.
+A due omission check SHALL decide whether the conversation shows concrete unfinished work worth tracking. A verified omission SHALL appear once as an extension-attributed reminder in the single agent receipt, and delivery SHALL steer busy main or wake idle main once. The reminder SHALL NOT create or modify a TODO, execute the work, or grant new authority. Insufficient, duplicate, or inapplicable results SHALL NOT send a reminder or a wake.
 
 #### Scenario: A requested step was never tracked
 - **WHEN** the user requested a fix and verification, the only TODO was the fix, and the current evidence establishes that verification is still outstanding
 - **THEN** the main agent receives a reminder to add the verification TODO and to perform the verification if still authorized and feasible
-- **AND** receipt delivery can wake the agent once, but the audit runs no verification and leaves the board unchanged unless the main agent acts.
+- **AND** receipt delivery steers a busy agent or wakes an idle agent once, but the audit runs no verification and leaves the board unchanged unless the main agent acts.
 
 #### Scenario: Missing work depends on an external fixture
 - **WHEN** the user requested integration testing but the required fixture is unavailable and the unfinished step is untracked
@@ -278,3 +267,13 @@ A due omission check SHALL assess whether the originating conversation establish
 #### Scenario: Recheck or stale reply
 - **WHEN** a later check finds the same omission on the same evidence, including after resume, or the board refills before a private answer returns
 - **THEN** no duplicate or stale reminder reaches or wakes the main agent.
+
+## ADDED Requirements
+
+### Requirement: A private child cannot act for the parent
+A private child SHALL NOT create split tasks, mutate the parent directly, delegate execution, or publish its transcript as a result. The parent SHALL apply only operations that pass existing write guards. Count, age, or the child model's opinion alone SHALL NOT authorize completion, cancellation, scope expansion, or task execution.
+
+#### Scenario: The child proposes and the parent guards the write
+- **WHEN** the private reviewer proposes a board operation
+- **THEN** the parent applies it only through existing write guards, and count, age, or the child's opinion alone does not authorize completion, cancellation, scope expansion, or execution
+- **AND** the child does not create tasks, mutate the parent directly, delegate execution, or publish its transcript.

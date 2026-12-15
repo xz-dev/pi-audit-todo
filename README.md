@@ -18,14 +18,14 @@ A **check** collects eligible work; it does not necessarily start a private revi
 
 | Check | When it runs |
 | --- | --- |
-| Initial (first new loop) | After the first ordinary main loop completes following startup or resume. Opening the session or aborting the first loop does not trigger this check. |
-| Ordinary loop | After the board settles at **30, 60, 90, …** ordinary completed main loops on the branch. Resuming at loop 467 checks first at 468, then at the absolute checkpoint at 480. Missed checkpoints are not replayed. If the first new loop is itself a checkpoint, both triggers produce one check. |
-| Empty-board omissions | After **10** completed ordinary main loops with no `pending` or `in_progress` items, then every **half of the ordinary loop interval** (currently 15 loops) while the board stays empty. |
-| Explicit branch navigation | Checks the newly selected branch immediately. |
-| Working time | At **10, 20, 30, … minutes** of ordinary work on the branch, even when only a participating child is working. Resuming at minute 36 leaves the next time check at 40. |
-| `/todo-audit` | Checks now using the same eligibility rules and pending work; it does not make an omission check due early. |
+| Initial (first new loop) | At the first main start that observes an ordinary loop completed after startup or resume. Opening the session, idle time, or an aborted or failed first loop only records that fact. |
+| Ordinary loop | At a main start that observes **30, 60, 90, …** completed ordinary loops. Resuming at loop 467 checks at the start observing 468, then at the start observing 480. Missed checkpoints are not replayed. If the first new loop is itself a checkpoint, both triggers produce one check. |
+| Empty-board omissions | At a main start that observes **10** completed ordinary loops with no `pending` or `in_progress` items, then every **half of the ordinary loop interval** (currently 15 loops) while the board stays empty. |
+| Explicit branch navigation | Rebinds accounting to the selected branch and does not check. The next main start can consider that branch. |
+| Working time | At a main start that observes **10, 20, 30, … minutes** of accrued ordinary work, including work recorded while only a participating child was busy. Resuming at minute 36 leaves the next time check at the start that observes minute 40. |
+| `/todo-audit` | Checks immediately when the closed prefix can be reviewed, using the same eligibility rules. A blocked check is not retained; run the command again after the turn closes. It does not make an omission check due early. |
 
-An empty board can still contain `completed` or `deleted` rows. A new conversation that stays empty checks for omissions at loops **10, 25, 40, …**. If the last unfinished item clears at loop 42, its first omission check is at 52 and the next at 67. Adding a `pending` or `in_progress` item stops this schedule; the next drain starts a fresh 10-loop wait. Reopening the same branch neither resets the wait nor replays missed checks. A concrete, evidence-backed omission prompts the main agent to add the missing TODO and continue the work if it is still authorized and can proceed. The auditor itself does not add the task, execute it or start a turn. No finding means no omission message. Partial omissions on a nonempty board are not checked.
+An empty board can still contain `completed` or `deleted` rows. A new conversation that stays empty checks for omissions at starts observing loops **10, 25, 40, …**. If the last unfinished item clears at loop 42, the next eligible starts observe 52 and 67. Adding a `pending` or `in_progress` item stops this schedule; the next drain starts a fresh 10-loop wait. Reopening the same branch neither resets the wait nor replays missed checks. A concrete, evidence-backed omission prompts the main agent to add the missing TODO and continue the work if it is still authorized and can proceed. The auditor itself does not add the task or execute it. No finding means no omission message and no wake. Partial omissions on a nonempty board are not checked.
 
 Each item ages independently from its last real change or a newer accepted review. It becomes due **strictly after 30 ordinary main loops or 30 minutes of ordinary work**. An item with a loop-0 baseline is not due by loop age at 30 and becomes eligible at 31. Pending tasks are included; an unchanged completed or deleted revision is reviewed once if accepted. `todo list` and no-op writes do not refresh age.
 
@@ -35,7 +35,7 @@ Working time is not wall-clock age. It runs while the main session or a particip
 
 New activations accumulate until a check. If a new activation still belongs to a group of **at least two** `in_progress` tasks, the check considers the current group as a whole. Two is a review threshold, not a maximum; transient activations and a restored, unchanged group do not trigger reviews by themselves.
 
-During model generation or tool execution, automatic checks accumulate work. The owner rechecks the live board at the next successful turn end, including items that became due during the wait. Ending a turn does not itself schedule a periodic check. `/todo-audit` and explicit branch navigation can check immediately when safe.
+Completed loops, accrued work, activity and board edits are facts. Automatic judgment happens only at a real ordinary main `turn_start`, including the next start after tools, and it uses the closed prefix rather than the turn about to run. Turn end, settlement, timers, model changes, compaction, navigation, child activity and another audit's cleanup do not evaluate, queue or dispatch a check. A final reply that closes a checkpoint sends nothing when main does not start again. `/todo-audit` can still check immediately when the prefix is closed.
 
 With a usable closed prefix, an available model and a live owner, the scheduler combines outstanding group and periodic work into **one unsplit private inquiry**, once per ID, plus an omission question if due. It does not replay missed checkpoints. Only one inquiry can run at a time; later arrivals join the next permitted batch.
 
@@ -50,7 +50,7 @@ After bounded recovery is exhausted before a decision is handed off, the audit r
 Automatic reviews and `/todo-audit` use the same rules:
 
 - **TUI only:** One transient notice groups stale results, evidence already covered by a newer review, and rejected or ineffective operations that changed nothing. A failed review checkpoint makes it a warning. If the TUI is unavailable, these details still stay out of model context.
-- **Main agent and operator:** One visible receipt groups instructions by outcome when there are changes or findings to report. It can request follow-up within the user's existing instructions. It grants no new authority and does not start a turn.
+- **Main agent and operator:** One visible receipt groups instructions by outcome when there are changes, unverified findings or an evidenced omission to report. It steers a busy agent or wakes an idle agent once, asks for follow-up only within the user's existing instructions, and grants no new authority. A pure KEEP, a TUI-only diagnostic, a stale result or a failure does not wake the agent. The receipt-driven start does not spend that checkpoint again.
 - **Internal only:** Accepted KEEP reasons stay in the branch's review records. A successful all-KEEP review without a missing TODO stays silent.
 
 **Mixed review:** If the audit moves #9 to `pending`, cannot verify activity on #10 and loses confirmation of a write to #11, the receipt labels #9 as **applied**. It asks the agent to verify progress on #10 and continue authorized work where possible. For #11, the agent should check the persisted board and retry only if the change is missing and still valid. If the audit keeps #12 and skips stale #13, neither appears in the receipt. Only the TUI explains the skip.
@@ -70,8 +70,8 @@ The owner remembers the unverified question on that branch. Later checks, includ
 ## Controls
 
 - `/todos`: Show the current board. The live panel retains the three latest completions and keeps active tasks above the focus window.
-- `/todo-audit`: Check for due TODO reviews. The `full` argument only reports that full reassessment is retired. This command replaces `/jev-audit`, which is no longer registered.
-- `/cancel-todo-audit`: Cancel only this session's pending audit work and running inquiry. It does not stop the main agent or another watchdog.
+- `/todo-audit`: Check for due TODO reviews now. The `full` argument only reports that full reassessment is retired. This command replaces `/jev-audit`, which is no longer registered. If the current turn is not a safe anchor, the check is not saved; run the command again.
+- `/cancel-todo-audit`: Cancel only this session's running inquiry. The unexamined check stays due behind the existing backoff and is not launched from the cancellation itself. It does not stop the main agent or another watchdog.
 - To disable automatic maintenance but keep the board, set `{"audit":{"enabled":false}}` in `${XDG_CONFIG_HOME:-$HOME/.config}/rpiv-todo/config.json` and reload Pi. `PI_AUDIT_TODO_DISABLE=1` also disables it.
 
 Deletion or reactivation by audit requires a narrow, explicit user instruction issued for the existing task, e.g. `Delete TODO #7` or `Mark #7 in_progress`. Completion requires a matching user directive or an explicit whole-item report such as `Task #7 completed`. The normal `todo` tool remains available for direct, user-directed bookkeeping. A model judgment is not independent verification of completion. Keep sensitive files outside the permitted scope; a remote model can process the fork’s inherited context.
