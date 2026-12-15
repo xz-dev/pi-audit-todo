@@ -411,7 +411,7 @@ it.each([false, true])("recovers setup and corrects text in one child; receipt f
 		}
 		expect(h.ctx.ui.setStatus).toHaveBeenCalledWith("pi-audit-todo:progress", expect.stringContaining("correcting | child 2/3, answer 2/3"));
 		expect(h.ctx.ui.setStatus).toHaveBeenLastCalledWith("pi-audit-todo:progress", undefined);
-		expect(vi.mocked(h.pi.sendMessage).mock.calls[0]?.[1]).toMatchObject({ triggerTurn: false });
+		expect(vi.mocked(h.pi.sendMessage).mock.calls[0]?.[1]).toMatchObject({ triggerTurn: true });
 	} finally {
 		await h.close();
 	}
@@ -575,7 +575,7 @@ it("writes a private result through the board once, keeps siblings with reasons,
 		expect(h.refresh).toHaveBeenCalledOnce();
 		expect(h.pi.sendMessage).toHaveBeenCalledWith(
 			expect.objectContaining({ content: expect.stringContaining("dependencies: #1") }),
-			{ deliverAs: "steer", triggerTurn: false },
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 		expect(h.branch.filter((e) => e.type === "custom" && e.customType === REVIEW_ENTRY)).toHaveLength(1);
 		await h.loop();
@@ -618,7 +618,7 @@ it.each([keep(1), unverified(1, "The parser is underway, but its integration is 
 						`#1 unverified: ${choice.kind === "unverified" ? choice.reason : "No fresh original evidence"}`,
 					),
 				},
-				{ triggerTurn: false },
+				{ triggerTurn: true },
 			]);
 			expect(JSON.stringify(receipt[0])).toContain("dependencies: #3");
 			expect(h.state().tasks).toMatchObject([row(1, "in_progress"), { ...row(2), blockedBy: [3] }, row(3)]);
@@ -718,7 +718,7 @@ it("separates a split and an uncertain write from applied, kept, rejected and st
 		expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/#2 not changed[\s\S]*#6 skipped/), "info");
 		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({ display: true, content: expect.stringContaining(split.reason) }),
-			{ deliverAs: "steer", triggerTurn: false },
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 		const receipt = String(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content);
 		expect(receipt).toContain("Applied: #5 pending → completed");
@@ -830,7 +830,7 @@ it("replays a single overdue item's checkpoint, ignores a repeated report, and a
 		await vi.waitFor(() => expect(h.pi.sendMessage).toHaveBeenCalledOnce());
 		expect(h.pi.sendMessage).toHaveBeenLastCalledWith(
 			expect.objectContaining({ content: expect.stringContaining("#1 unverified: No fresh original evidence") }),
-			{ deliverAs: "steer", triggerTurn: false },
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 		expect(replayAudit(h.branch).reviews.get(1)).toEqual(reviewed);
 		await h.command("todo-audit");
@@ -1058,7 +1058,7 @@ it("combines the live omission question and due terminal revision in one private
 		expect(replayAudit(h.branch).reviews.get(1)?.keepReason).toBe(keep(1).reason);
 		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({ display: true, content: expect.stringContaining("Verify the CLI") }),
-			{ deliverAs: "steer", triggerTurn: false },
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 		const receipt = String(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content);
 		expect(receipt).toContain("Add the missing TODO. Continue if the work is still authorized and can proceed.");
@@ -1094,7 +1094,7 @@ it.each(["absent", "throwing"])("delivers an omission once when the notification
 			expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("#1 skipped"), "info");
 		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({ display: true, content: expect.stringContaining(omission.work) }),
-			{ deliverAs: "steer", triggerTurn: false },
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 		expect(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content).not.toContain("skipped");
 		await h.close();
@@ -1127,7 +1127,7 @@ it("asks the agent to track a blocked omission without writing the board or repe
 		await flush();
 		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({ content: expect.stringContaining(work) }),
-			{ deliverAs: "steer", triggerTurn: false },
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 		const receipt = vi.mocked(h.pi.sendMessage).mock.calls[0][0].content;
 		expect(receipt).toContain("If blocked, track it as pending with its prerequisite or resumption condition.");
@@ -1475,7 +1475,7 @@ it.each([false, true])("collects after generation retry at minute 100 (edit #11:
 		expect(reviews.get(11)?.keepReason).toBe(edit ? undefined : keep(11).reason);
 		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({ content: expect.stringContaining("#9 in_progress → pending; description updated") }),
-			{ deliverAs: "steer", triggerTurn: false },
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 		expect(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content).not.toMatch(/#10|#11|kept:/);
 	} finally {
@@ -2371,7 +2371,7 @@ it.each([false, true])(
 					display: true,
 					content: expect.stringMatching(/#4 pending → completed[\s\S]*#5 unverified/),
 				}),
-				{ deliverAs: "steer", triggerTurn: false },
+				{ deliverAs: "steer", triggerTurn: true },
 			);
 			expect(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content).not.toContain("skipped");
 			expect(h.ctx.ui.notify).toHaveBeenCalledWith(
@@ -2611,6 +2611,38 @@ it("does not claim when a turn starts before the new prompt is persisted", async
 		await flush();
 		expect(h.evaluations).toHaveLength(evaluations + 1);
 		expect(h.requests()).toEqual([[1]]);
+	} finally {
+		await h.close();
+	}
+});
+
+it("steers one reportable receipt and does not re-spend that checkpoint on the following start", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		h.board([row(1)]);
+		h.respond(() => ({ items: [unverified(1, "The wait is not established.")] }));
+		await h.loops(60);
+		expect(h.requests()).toEqual([]);
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+		await h.turnStart();
+		await flush();
+		expect(h.requests()).toEqual([[1]]);
+		expect(h.pi.sendMessage).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				customType: "pi-audit-todo",
+				display: true,
+				content: expect.stringContaining("#1 unverified:"),
+			}),
+			{ deliverAs: "steer", triggerTurn: true },
+		);
+		const evaluations = h.evaluations.length;
+		await h.turnStart();
+		await flush();
+		expect(h.evaluations).toHaveLength(evaluations + 1);
+		expect(h.evaluations.at(-1)?.items).toBe(false);
+		expect(h.requests()).toEqual([[1]]);
+		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
 	} finally {
 		await h.close();
 	}

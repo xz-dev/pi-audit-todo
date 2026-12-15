@@ -483,7 +483,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					].join("\n"),
 					details: { key: job.key, ...(omissionSources && { omissionSources }) },
 				},
-				{ deliverAs: "steer", triggerTurn: false },
+				{ deliverAs: "steer", triggerTurn: true },
 			);
 	}
 
