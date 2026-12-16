@@ -7,7 +7,7 @@ Make the TODO overlay easy to reopen while preserving keyboard access and ordina
 ## Requirements
 
 ### Requirement: Expand the TODO overlay by clicking the collapsed hint
-In a Pi fullscreen TUI that supports widget mouse input, the collapsed TODO overlay SHALL show a clickable expand hint. An unmodified left click within the displayed span of the hint (including its prefix) SHALL expand the panel once; the hint row SHALL NOT act as an expand control when the panel is open. An unmodified left click within the displayed span of the heading (including its icon and task count) SHALL toggle either state. Each span SHALL cover the terminal columns from its first displayed glyph through its last, including any truncation marker. A click to the right of either span SHALL NOT toggle the panel or be consumed by the TODO widget. Modified clicks, other buttons, wheel, drag, task rows, and blank spacer rows SHALL retain their existing behavior.
+In a Pi fullscreen TUI that supports widget mouse input, the collapsed TODO overlay SHALL show a clickable expand hint. An unmodified left click within the displayed span of the hint (including its prefix) SHALL expand the panel once; the hint row SHALL NOT act as an expand control when the panel is open. An unmodified left click within the displayed span of the heading (including its icon and task count) SHALL toggle either state.
 
 #### Scenario: Click the hint while collapsed
 - **WHEN** the TODO panel is collapsed in Pi fullscreen and the user left-clicks within the displayed hint below `Todos` without modifiers
@@ -36,3 +36,7 @@ In a Pi fullscreen TUI that supports widget mouse input, the collapsed TODO over
 #### Scenario: Other mouse input passes through
 - **WHEN** the user scrolls, drags, clicks the spacer, or uses a modified or non-left click on the hint
 - **THEN** the TODO widget does not consume the event or toggle the panel.
+
+#### Scenario: Requirement statement continued
+- **WHEN** the conditions already stated for this requirement hold
+- **THEN** Each span SHALL cover the terminal columns from its first displayed glyph through its last, including any truncation marker. A click to the right of either span SHALL NOT toggle the panel or be consumed by the TODO widget. Modified clicks, other buttons, wheel, drag, task rows, and blank spacer rows SHALL retain their existing behavior.
