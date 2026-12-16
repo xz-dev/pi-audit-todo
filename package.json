@@ -10,7 +10,7 @@
 		"coding-agent"
 	],
 	"type": "module",
-	"license": "MIT",
+	"license": "AGPL-3.0-only",
 	"author": "Xiangzhe",
 	"scripts": {
 		"test": "vitest run"
@@ -36,7 +36,7 @@
 		"locales/",
 		"todo.ts",
 		"todo-overlay.ts",
-		"LICENSE",
+		"LICENSE", "LICENSE-MIT",
 		"docs/",
 		"!docs/*.png",
 		"!docs/*.jpg",

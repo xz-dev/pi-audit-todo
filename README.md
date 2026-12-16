@@ -82,4 +82,4 @@ This repository is the project: the package source, documentation, and history a
 
 ## License
 
-[MIT](LICENSE). Copyright notices for both the original upstream author and this project's author are retained in the license file.
+Licensed under [AGPL-3.0-only](LICENSE). Code contributed before 6ace50d was released under the MIT License (see [LICENSE-MIT](LICENSE-MIT)); those notices are retained. Copyright notices for both the original upstream author and this project's author are retained in [LICENSE-MIT](LICENSE-MIT).
