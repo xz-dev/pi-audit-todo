@@ -45,6 +45,22 @@ import {
 } from "./history.ts";
 
 const RECEIPT = "pi-audit-todo";
+const FOLLOW_UP = {
+	scope: [
+		"Reconcile scope with the latest request and later work. Update or split what remains. Delete only if obsolete and explicitly authorized.",
+		"If only part is underway, keep it in_progress. Track deferred work as pending with its prerequisite or resumption condition.",
+	].join("\n"),
+	result: "Verify the result against all acceptance criteria. Preserve any unfinished work. Do not repeat verified work.",
+	blocker: "Check the blocker before changing the board. Record a confirmed prerequisite or resumption condition. Correct stale dependencies.",
+	timing: "Revisit timing. Check priorities and prerequisites. Decide whether to start or resume now. If not, name the next checkpoint or blocker.",
+	progress: [
+		"Verify actual progress before changing the board. Do not restart work just because records are missing.",
+		"Continue authorized work that can proceed. Keep only work actually underway in_progress.",
+		"Mark paused work pending. Record its prerequisite or resumption condition.",
+		"If only part can proceed, track the deferred part separately.",
+	].join("\n"),
+	facts: "Verify the missing facts before changing the board.",
+};
 const PROGRESS_KEY = "pi-audit-todo:progress";
 const RETRY_WORK_MS = 60_000;
 const WHOLE_ATTEMPT_LIMIT = 3;
@@ -318,8 +334,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		const originalBoard = getState(sid(job.ctx));
 		const notices: string[] = [];
 		const lines: string[] = [];
-		const verifyProgress: string[] = [];
-		const verifyFacts: string[] = [];
+		const findings = new Map<keyof typeof FOLLOW_UP, Choice[]>();
 		const verifyWrites: string[] = [];
 		const accepted = new Map<number, string | undefined>();
 		const applied = new Set<number>();
@@ -344,9 +359,10 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			if (choice.kind === "unverified") {
 				const question = job.questions.get(choice.id)!;
 				observations.push(question);
-				lines.push(`#${choice.id} unverified: ${reason}`);
-				const targets = before.task.status === "in_progress" ? verifyProgress : verifyFacts;
-				targets.push(`#${choice.id}`);
+				const action = choice.followUp ?? (before.task.status === "in_progress" ? "progress" : "facts");
+				const group = findings.get(action) ?? [];
+				group.push(choice);
+				findings.set(action, group);
 				continue;
 			}
 			if (choice.kind === "keep") {
@@ -451,15 +467,10 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			}
 		}
 		if (notices.length && ctx?.mode === "tui") notify(["TODO audit", ...notices].join("\n"), noticeLevel);
-		if (verifyProgress.length)
-			lines.push(
-				`\nFor ${verifyProgress.join(", ")}: Verify actual progress before changing the board.`,
-				"Continue authorized work that can proceed. Keep only work actually underway in_progress.",
-				"Mark paused work pending. Record its prerequisite or resumption condition.",
-				"If only part can proceed, track the deferred part separately.",
-			);
-		if (verifyFacts.length)
-			lines.push(`\nFor ${verifyFacts.join(", ")}: Verify the missing facts before changing the board.`);
+		for (const [action, group] of findings) {
+			const ids = group.map(({ id }) => `#${id}`).join(", ");
+			lines.push("", ...group.map(({ id, reason }) => `#${id} unverified: ${reason}`), `For ${ids}: ${FOLLOW_UP[action]}`);
+		}
 		if (verifyWrites.length)
 			lines.push(
 				`\nFor ${verifyWrites.join(", ")}: Check the persisted board before retrying.`,
@@ -496,6 +507,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 				return item?.task.status === "in_progress" ? [[id, activeEvidenceAfter(item, sourceOrder)] as const] : [];
 			}),
 		);
+		const afterCreation = (id: number, ref: string) => isAfter(sourceOrder, ref, job.history.items.get(id)?.created);
 		const freshActiveSource = (id: number, ref: string) => isAfter(sourceOrder, ref, activeCutoffs.get(id));
 		return (options.run ?? runPrivateInquiry<AuditDecision>)({
 			runtime: acquireRuntime,
@@ -518,7 +530,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					job.ids,
 					board,
 					refs,
-					(id, ref) => isAfter(sourceOrder, ref, job.history.items.get(id)?.created),
+					afterCreation,
 					freshActiveSource,
 				),
 			prompt: () =>
@@ -537,6 +549,7 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 					activeCutoffs,
 					freshActiveSource,
 					!!job.emptyPeriod,
+					afterCreation,
 				),
 			correction: (_error, _resultFile, rejection) => buildInquiryCorrection(rejection, {
 				kind: "file",

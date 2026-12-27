@@ -31,6 +31,23 @@ it("validates an explicitly requested board-level answer without inventing item 
 	});
 });
 
+it("rejects invalid follow-up actions and never treats a known wait as a missed start", () => {
+	const timing = { ...keep(31), kind: "unverified", followUp: "timing", sources: ["e1"] };
+	const rejected = { valid: false, rejection: { item: "#31", field: "followUp" } };
+	for (const invalid of [{ followUp: "delete" }, { kind: "keep" }, { patch: { status: "completed" } }]) {
+		expect(check({ ...timing, ...invalid }, keep(39))).toMatchObject(rejected);
+	}
+	for (const task of [
+		{ ...board[0], blockedBy: [39] },
+		{ ...board[0], status: "in_progress" as const },
+		{ ...board[0], status: "completed" as const },
+		{ ...board[0], status: "deleted" as const },
+	]) {
+		expect(validateChoices({ items: [timing] }, [31], [task, board[1]], refs)).toMatchObject(rejected);
+	}
+	expect(check({ ...timing, sources: [] }, keep(39))).toMatchObject({ valid: false, rejection: { field: "sources" } });
+});
+
 it("rejects a KEEP when sanitization leaves no reason", () => {
 	expect(check({ ...keep(31), reason: "\u001b[31m \u001b[0m" }, keep(39))).toMatchObject({
 		valid: false, rejection: { item: "#31", field: "reason" },

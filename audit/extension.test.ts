@@ -631,6 +631,92 @@ it.each([keep(1), unverified(1, "The parser is underway, but its integration is 
 	},
 );
 
+it("distinguishes the original request from later evidence for each task in the same inquiry", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		h.board([row(1)]);
+		const ref = await h.loop("The guide now covers the setup steps.");
+		h.board([row(1), row(2)]);
+		await h.loops(31);
+		const scope = { ...unverified(1, "Check which setup steps remain."), followUp: "scope", sources: [ref] };
+		h.respond(() => ({ items: [scope, unverified(2, "Check the release target.")] }));
+		await h.command("todo-audit");
+		await flush();
+		const inquiry = h.run.mock.calls[0][0];
+		expect(inquiry.prompt("result.json")).toContain(JSON.stringify({ 1: ref, 2: null }));
+		expect(inquiry.validate({ items: [scope, { ...scope, id: 2 }] })).toMatchObject({
+			valid: false, rejection: { item: "#2", field: "sources" },
+		});
+		const receipt = String(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content);
+		expect(receipt).toContain("For #1: Reconcile scope");
+		expect(receipt).toContain("For #2: Verify the missing facts");
+	} finally {
+		await h.close();
+	}
+});
+
+it("reconciles overlapping work before revisiting missed starts without changing or renewing those tasks", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		const tasks = [row(12), { ...row(13), blockedBy: [11] }, row(14), row(15), row(11, "completed")];
+		h.board(tasks);
+		await h.loops(31);
+		const build = await h.loop("The build passed. Client acceptance was next.");
+		const docs = await h.loop("The release notes now cover the maintenance instructions. Work shifted to examples and screenshots.");
+		h.respond(() => ({ items: [
+			{ ...unverified(12, "The notes cover the instructions. Release checks remain."), followUp: "scope", sources: [docs] },
+			{ ...unverified(13, "The build passed before work moved to examples."), followUp: "timing", sources: [build, docs] },
+			{ ...unverified(14, "Packaging still matters. Work shifted to examples and screenshots."), followUp: "timing", sources: [docs] },
+			keep(15), keep(11),
+		] }));
+		await h.command("todo-audit");
+		await flush();
+		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
+		const receipt = String(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content);
+		expect(receipt).toContain("#12 unverified: The notes cover the instructions. Release checks remain.");
+		expect(receipt).toMatch(/For #12: Reconcile scope.*split.*delet/i);
+		expect(receipt).toMatch(/For #13, #14: Revisit timing.*start or resume.*checkpoint/i);
+		expect(receipt).not.toMatch(/#15|Verify the missing facts|Continue authorized work|Applied:/);
+		expect(h.state().tasks).toEqual(tasks);
+		await h.command("todo-audit");
+		await flush();
+		expect(h.run).toHaveBeenCalledOnce();
+	} finally {
+		await h.close();
+	}
+});
+
+it("asks for the result or the blocker, not a start, when acceptance or readiness is in doubt", async () => {
+	const h = harness();
+	try {
+		await h.start();
+		const tasks = [row(1, "completed"), row(2), row(3, "in_progress"), row(4)];
+		h.board(tasks);
+		await h.loops(31);
+		const report = await h.loop("The build passed, but client acceptance failed. The fixture may still need approval.");
+		h.respond(() => ({ items: [
+			{ ...unverified(1, "Client acceptance failed after the build passed."), followUp: "result", sources: [report] },
+			{ ...unverified(2, "Check whether fixture approval is still missing."), followUp: "blocker", sources: [report] },
+			{ ...unverified(3, "Check the client test result."), followUp: "result", sources: [report] },
+			unverified(4, "No release target specified."),
+		] }));
+		await h.command("todo-audit");
+		await flush();
+		expect(h.pi.sendMessage).toHaveBeenCalledOnce();
+		const receipt = String(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content);
+		expect(receipt).toMatch(/For #1, #3: Verify the result.*acceptance/i);
+		expect(receipt).toMatch(/For #2: Check the blocker.*prerequisite.*resumption condition/i);
+		expect(receipt).toContain("For #4: Verify the missing facts");
+		expect(receipt).not.toMatch(/start or resume|Continue authorized work|Applied:/);
+		expect(h.state().tasks).toEqual(tasks);
+		expect(replayAudit(h.branch).reviews.size).toBe(0);
+	} finally {
+		await h.close();
+	}
+});
+
 it("groups unverified active work without asking to start an unverified pending task", async () => {
 	const h = harness();
 	try {
@@ -699,7 +785,10 @@ it("separates a split and an uncertain write from applied, kept, rejected and st
 		await h.loops(31);
 		const ref = await h.loop("The parser is active, integration deferred. #3 waits for a fixture.");
 		const completion = await h.loop("Task #5 completed.");
-		const split = unverified(1, "Track active parser work separately from deferred integration.");
+		const split = {
+			...unverified(1, "Track active parser work separately from deferred integration."),
+			followUp: "scope", sources: [ref],
+		};
 		h.respond(() => ({ items: [
 			split,
 			{ id: 2, kind: "update", patch: { addBlockedBy: [2] }, sources: [ref], reason: "Invalid prerequisite" },
@@ -722,8 +811,9 @@ it("separates a split and an uncertain write from applied, kept, rejected and st
 		);
 		const receipt = String(vi.mocked(h.pi.sendMessage).mock.calls[0][0].content);
 		expect(receipt).toContain("Applied: #5 pending → completed");
-		expect(receipt).toContain("For #1: Verify actual progress");
-		expect(receipt).toContain("track the deferred part separately");
+		expect(receipt).toContain("For #1: Reconcile scope");
+		expect(receipt).toMatch(/in_progress.*pending.*prerequisite or resumption condition/);
+		expect(receipt).not.toContain("For #1: Verify actual progress");
 		expect(receipt).toContain("#3 write unverified");
 		expect(receipt).toContain("For #3: Check the persisted board before retrying.");
 		expect(receipt).toContain("Retry only if the change is missing and still valid.");

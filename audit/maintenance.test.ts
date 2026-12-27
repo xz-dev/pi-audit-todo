@@ -221,6 +221,19 @@ it.each(["These TODO items need periodic maintenance.", "New parallel activity. 
 	},
 );
 
+it("keeps the latest user requirement visible when reviewing pending work after a long detour", () => {
+	const refs = evidence([]);
+	refs.set("request", { role: "user", text: "Skip packaging. Keep client acceptance." });
+	for (let i = 0; i < 35; i++) refs.set(`a${i}`, { role: "assistant", text: `Document example ${i}.` });
+	const prompt = makePrompt([item(1)], [1], "Periodic maintenance", refs);
+	expect(prompt).toContain("Skip packaging. Keep client acceptance.");
+	expect(prompt).toContain("Document example 34.");
+	expect(prompt).not.toContain("Document example 0.");
+	expect(prompt).toMatch(/followUp[\s\S]+scope[\s\S]+result[\s\S]+blocker[\s\S]+timing/);
+	expect(prompt).toMatch(/scope:.*requirements changed.*another task covers part or all/i);
+	expect(prompt).toMatch(/timing:.*without a milestone.*exclude .*deliberate deferrals and planned waits/i);
+});
+
 it("uses original, in-window evidence only for active keeps", () => {
 	const assistant = (id: string, text: string): SessionEntry => ({
 		id,
