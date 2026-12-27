@@ -57,6 +57,21 @@ Automatic reviews and `/todo-audit` use the same rules:
 
 **Missing TODO:** If you requested a fix and verification but only the fix was tracked and completed, the reminder asks the agent to add the verification TODO and run the check if still authorized and feasible. If a test fixture is missing, the agent should record the task as `pending` and name the fixture it needs.
 
+## How the audit chooses the next action
+
+Before keeping an item unchanged, the reviewer compares it with the latest user request, related tasks and later work. When a guarded correction cannot resolve a finding, the reviewer asks **one question per item**, in this order:
+
+| Question | When to ask | What the main agent should do |
+| --- | --- | --- |
+| What remains? (`scope`) | Requirements changed, another task covered some or all of the work, or one item mixes active and deferred work. | Reconcile the remaining scope. Update or split it. Delete only if obsolete and explicitly authorized. |
+| Does the result meet the goal? (`result`) | An output lacks acceptance evidence, or a later result contradicts completion. | Check the acceptance criteria. Preserve unfinished work without repeating verified steps. |
+| Is it still blocked? (`blocker`) | A dependency, approval or resumption condition may be outdated or incorrect. | Check that condition. Record the actual prerequisite or correct the stale dependency. |
+| When should work start or resume? (`timing`) | Pending work missed its planned start, or work repeatedly shifted elsewhere even without a milestone. | Check priorities and prerequisites. Decide whether to start now or identify the next checkpoint or blocker. |
+
+For example, if #18 supplied the maintenance notes from #12, check which release checks still belong to #12 before revisiting its timing. If client acceptance was due after a successful build but work moved to documentation, revisit its timing. An accurate wait for a fixture or a planned later turn stays silent.
+
+These are follow-ups on `unverified` findings, not new task states or permission to act. A specific follow-up requires a relevant original message after task creation. Age, task order and missing records alone do not prove neglect. If activity is unclear, check the current job or output before restarting anything. Otherwise check the specific missing fact. The receipt groups items that need the same action.
+
 ## Active, paused, and unverified tasks
 
 - **Keep `in_progress`** while someone is actually working on the item. Debugging a failing test or observing an ongoing test run counts; waiting for a fixture without doing more work does not.

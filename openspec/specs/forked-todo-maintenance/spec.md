@@ -143,6 +143,38 @@ Only the owning parent plugin SHALL apply a validated decision on the real paren
 - **THEN** one ordinary main request receives the receipt
 - **AND** neither a duplicate callback nor the resulting turn start reopens that same audit solely because the receipt arrived, and the receipt does not wait for user input, claim user authorization, or ask the agent to repeat an applied operation.
 
+### Requirement: Classify unresolved items by the next decision
+Before KEEP, the reviewer SHALL compare each item with user instructions, related tasks and later work. If a guarded correction cannot resolve a concern, return `unverified` with the first supported `followUp`: `scope`, `result`, `blocker`, then `timing`. The owner SHALL group reasons and one instruction per action in the existing receipt. Findings SHALL NOT change the board, authority, review baseline, scheduling or repeat suppression.
+
+#### Scenario: One action per unresolved item
+- **WHEN** the reviewer must choose among several concerns
+- **THEN** first reconcile changed requirements, overlapping work or mixed deliverables (`scope`). Identify what remains. Ask the main agent to update or split it, and to verify obsolescence and explicit authority before deletion.
+- **AND** otherwise check uncertain or contradicted outputs against acceptance criteria (`result`). Preserve unfinished work without repeating verified steps.
+- **AND** if scope and result are clear, verify a disputed dependency, approval or resumption condition (`blocker`). Record the actual prerequisite or correct a stale dependency.
+- **AND** only for still-relevant pending work that missed a start or resumption point, or saw sustained diversion even without a milestone, ask whether to start or resume now or at what checkpoint (`timing`). Do not presume neglect or require an immediate switch.
+
+#### Scenario: Evidence and status limit the available actions
+- **WHEN** the reviewer proposes a specific follow-up
+- **THEN** it SHALL cite a supporting original message after the item's creation. The inquiry SHALL distinguish the latest user request from eligible later observations. No follow-up may accompany a patch or another decision kind. Only `result` can apply to completed items. None applies to deleted items.
+- **AND** `timing` SHALL NOT apply to work underway, deliberately deferred, scheduled for later or blocked, including any recorded prerequisite not known to be completed.
+- **AND** without supporting evidence the reviewer SHALL omit `followUp`. An accurate pending wait or planned sequence warrants KEEP. An unresolved fact warrants a concrete check, not an inference from silence, age or ID order. The existing active evidence and guarded write rules still apply.
+
+#### Scenario: Later work changes what remains
+- **WHEN** #18 covers the maintenance notes from pending #12, release checks remain and other work has progressed
+- **THEN** the receipt asks the agent to reconcile #12 with #18 and preserve the outstanding checks, not to start the original scope or delete it.
+
+#### Scenario: Acceptance and readiness differ
+- **WHEN** client acceptance failed after an apparent completion and another item has conflicting information about fixture approval
+- **THEN** the receipt directs the first item to result verification and the second to a blocker check without asking to start either.
+
+#### Scenario: Revisit unscheduled work without nagging about a real wait
+- **WHEN** pending acceptance missed its agreed build milestone, another ready task was repeatedly bypassed without a milestone, and a third correctly waits on a fixture
+- **THEN** the first two receive one shared timing question, the third remains silent and the board stays unchanged.
+
+#### Scenario: A requirement predates the item
+- **WHEN** the original request is older than the recent message window and no later observation supports a concern about the item
+- **THEN** the reviewer can still see that request as context, but cannot use it alone to justify a specific follow-up. If activity is unclear the receipt asks for the missing fact.
+
 ### Requirement: Scope follow-up requests to the reported outcomes
 For both automatic and manual reviews, the owner SHALL tell the main agent which changes already took effect and which findings require action. The receipt SHALL assign instructions to the relevant items by outcome, not by review trigger. It SHALL give shared instructions once per group of affected items and state once that the audit grants no new authority. A continuation for the receipt SHALL NOT deny that follow-up is requested or expand the user's instructions.
 
