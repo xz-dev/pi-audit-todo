@@ -232,7 +232,12 @@ The built-in `todo` guidance SHALL reserve `in_progress` for work actually under
 - **THEN** Pausing or splitting SHALL NOT be represented as completion of unfinished scope. Configured guidance overrides SHALL retain their existing replacement semantics.
 
 ### Requirement: Retry a failed private audit without repeating its trigger
-For each admitted maintenance or parallel review, the plugin SHALL allow one initial whole attempt and at most two immediate retries to obtain a private decision. Any returned or thrown inquiry failure before decision handoff SHALL qualify, without error-text or status-code matching.
+For each admitted maintenance or parallel review, the plugin SHALL allow one initial whole attempt and at most two immediate retries to obtain a private decision. A structured fork size limit SHALL stop replacement. Other returned or thrown inquiry failures before decision handoff SHALL qualify without matching error text or status codes.
+
+#### Scenario: A fork exceeds a runtime size limit
+- **WHEN** the shared runtime reports a fork size limit
+- **THEN** the owner warns once with available evidence and applies no decision. During this attachment, later automatic checks SHALL NOT fork while the selected branch contains the failed anchor, even after ordinary backoff.
+- **AND** an explicit `/todo-audit` or a branch without the failed anchor can still check due work. A second failure on another branch does not lift the pause. A valid decision clears the pause for its own prefix.
 
 #### Scenario: Recovery from unlike failures
 - **WHEN** lazy runtime acquisition fails before a child exists, the next attempt's provider fails after native recovery, and the third attempt returns a valid decision

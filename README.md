@@ -43,7 +43,9 @@ The reviewer reads the parent's effective session context in a private fork. It 
 
 An inquiry freezes its parent prefix, targets and eligible original evidence at dispatch. A text-only reply, wrong tool or invalid result is corrected in the same child, with up to three answers per child. When known, a validation correction identifies the rejected item or field. If the whole attempt fails, the audit can retry the same frozen question from its original snapshot, at most twice. All attempts share four read-only evidence calls; submitting the result does not consume that budget. Native provider retries are separate.
 
-After bounded recovery is exhausted before a decision is handed off, the audit reports the last error and the final child's verified session path when available. It retains unresolved work and adds any newcomers to the same backlog. After **30 more ordinary main loops or 60 more seconds of ordinary work**, the next permitted dispatch asks one reconciled question for the combined set, rather than retrying an old snapshot or dispatching newcomers separately. Cancellation stops retries, and a failed attempt never writes the board.
+A fork size limit is different from a transient failure. The audit reports it once and pauses automatic retries while this attachment's branch still contains the failed anchor. Use `/todo-audit` to retry explicitly, or select a branch without that prefix. A valid decision clears the pause. Existing private JSONL files are not deleted.
+
+For other failures, after bounded recovery is exhausted before a decision is handed off, the audit reports the last error and the final child's verified session path when available. It retains unresolved work and adds any newcomers to the same backlog. After **30 more ordinary main loops or 60 more seconds of ordinary work**, the next permitted dispatch asks one reconciled question for the combined set, rather than retrying an old snapshot or dispatching newcomers separately. Cancellation stops retries, and a failed attempt never writes the board.
 
 ## Who sees audit results?
 
