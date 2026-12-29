@@ -9,6 +9,7 @@ import {
 	activeIds,
 	CLOCK_ENTRY,
 	collectTargets,
+	createAuditReplay,
 	dueItems,
 	omissionCheckDue,
 	REVIEW_ENTRY,
@@ -16,6 +17,15 @@ import {
 	SETTLED_ENTRY,
 	WORK_LIMIT_MS,
 } from "./history.ts";
+
+function checkPrefixes(entries: SessionEntry[]) {
+	const read = createAuditReplay();
+	const views = entries.map((_, index) => read(entries.slice(0, index + 1)));
+	// Compare after all appends: previously claimed views must not have advanced with the reader.
+	for (const [index, view] of views.entries()) {
+		expect(view, entries[index].id).toEqual(replayAudit(entries.slice(0, index + 1)));
+	}
+}
 
 it("counts each ordinary tool turn only after all its own results close it", () => {
 	const message = (id: string, value: SessionMessageEntry["message"]): SessionMessageEntry => ({
@@ -49,6 +59,7 @@ it("counts each ordinary tool turn only after all its own results close it", () 
 	expect(replayAudit(later)).toMatchObject({ loops: 1, hasOpenLoop: true });
 	const closed = [...later, result("last-result", "second"), result("duplicate-result", "second")];
 	expect(replayAudit(closed)).toMatchObject({ loops: 2, hasOpenLoop: false });
+	checkPrefixes(closed);
 });
 
 it("replays a new empty period at the closure of the loop draining the board", () => {
@@ -77,6 +88,7 @@ it("replays a new empty period at the closure of the loop draining the board", (
 	expect(replayAudit(later).emptyPeriod).toEqual({ id: "drain", loops: 42 });
 	const refilled = [...later, snapshot("refill", "in_progress"), turn("44")];
 	expect(replayAudit(refilled).emptyPeriod).toBeUndefined();
+	checkPrefixes(refilled);
 	expect(replayAudit([...refilled, snapshot("drain-again")]).emptyPeriod).toEqual({ id: "drain-again", loops: 44 });
 });
 
@@ -121,11 +133,19 @@ it("reads nested native commits once and ignores old tool results and unrelated 
 		customType: REVIEW_ENTRY,
 		data: [{ id: 1, revision: "a", workMs: WORK_LIMIT_MS + 1, loops: 0 }],
 	};
-	const left = replayAudit([nested, active, delayed, clock, review]);
+	const branch = [nested, active, delayed, clock, review];
+	checkPrefixes(branch);
+	const read = createAuditReplay();
+	const left = read(branch);
 	expect(left.items.get(1)).toMatchObject({ created: "n", revision: "a" });
 	expect(activeIds(left)).toEqual([1]);
 	expect(dueItems(left, left.workMs)).toEqual([]);
-	const right = replayAudit([nested, delayed, clock, review]);
+	// Replace an interior entry in place, retaining its ID and the branch tip.
+	branch[1] = { ...nested, id: active.id };
+	expect(read(branch)).toEqual(replayAudit(branch));
+	const right = read([nested, delayed, clock, review]);
+	expect(read([])).toEqual(replayAudit([]));
+	expect(read([nested, active, delayed, clock, review])).toEqual(left);
 	expect(activeIds(right)).toEqual([]);
 	expect(right.reviews.size).toBe(0);
 	expect(dueItems(right, right.workMs).map((x) => x.task.id)).toEqual([1]);
@@ -239,6 +259,7 @@ it("replays only branch-local activation demand, coverage and the admitted origi
 		observations: [observation],
 	};
 	const selected = [...branch, text("arrived-in-flight"), entry("answer", ANSWER_ENTRY, answer)];
+	checkPrefixes(selected);
 	const read = replayAudit(selected);
 	expect(read.observations.get(2)).toEqual(observation);
 	expect(read.reviews.size).toBe(0);
@@ -401,6 +422,8 @@ it("keeps delta history equivalent to snapshots through active edits, reviews, d
 	};
 	const deltas = history(true);
 	const snapshots = history(false);
+	checkPrefixes(deltas);
+	checkPrefixes(snapshots);
 	for (let i = 1; i <= deltas.length; i++) {
 		expect(replayAudit(deltas.slice(0, i)), deltas[i - 1].id).toEqual(replayAudit(snapshots.slice(0, i)));
 	}
@@ -409,4 +432,24 @@ it("keeps delta history equivalent to snapshots through active edits, reviews, d
 	expect(replayAudit(deltas.slice(0, 10)).emptyPeriod).toEqual({ id: "drain", loops: 0 });
 	expect(replayAudit(deltas).generation).toBe("reset");
 	expect(replayAudit(deltas).items.get(1)?.created).toBe("reuse");
+});
+
+it("does not reread legacy board snapshots on repeated checks or append-only updates", () => {
+	const read = createAuditReplay();
+	let reads = 0;
+	const branch: SessionEntry[] = Array.from({ length: 1778 }, (_, i) => ({
+		id: `board-${i}`, parentId: null, timestamp: "", type: "custom", customType: "rpiv-todo-state",
+		get data() {
+			reads++;
+			return { action: "update", tasks: [{ id: 1, subject: `Edit ${i}`, status: "pending" }], nextId: 2 };
+		},
+	}));
+	const claimed = read(branch);
+	expect(reads).toBeGreaterThan(0);
+	reads = 0;
+	read([...branch]);
+	branch.push({ id: "clock", parentId: null, timestamp: "", type: "custom", customType: CLOCK_ENTRY, data: 123 });
+	expect(read(branch).workMs).toBe(123);
+	expect(claimed.workMs).toBe(0);
+	expect(reads).toBe(0);
 });

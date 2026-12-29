@@ -498,6 +498,44 @@ it("reports only the bounded final execution error and verified child path", asy
 	}
 });
 
+it("does not refork an oversized prefix on later checkpoints, but accepts a different branch", async () => {
+	const cause = Object.assign(new RangeError("too large"), { code: "ERR_STRING_TOO_LONG" });
+	const fork = vi.fn<PrivateRuntime["fork"]>().mockRejectedValue(new Error("fork failed", { cause }));
+	const h = harness(true, async () => ({ fork, dispose() {} }));
+	try {
+		await h.start();
+		h.board([row(1)]);
+		await h.startWork();
+		h.seedLoops(31);
+		const earlier = h.branch.slice();
+		h.seedLoops(1);
+		await h.command("todo-audit");
+		await vi.waitFor(() => expect(h.ctx.ui.notify).toHaveBeenCalledOnce());
+		expect(fork).toHaveBeenCalledOnce();
+		expect(h.ctx.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/size limit/i), "warning");
+		expect(h.ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("3 attempts"), "warning");
+		h.advance(60_001);
+		await h.loops(31);
+		expect(h.run).toHaveBeenCalledOnce();
+		expect(h.pi.sendMessage).not.toHaveBeenCalled();
+		const firstBranch = h.branch.slice();
+		h.select(earlier);
+		h.seedLoops(1);
+		await h.emit("session_tree");
+		await h.turnStart();
+		await vi.waitFor(() => expect(h.ctx.ui.notify).toHaveBeenCalledTimes(2));
+		expect(fork).toHaveBeenCalledTimes(2);
+		h.select(firstBranch);
+		await h.emit("session_tree");
+		await h.turnStart();
+		expect(h.run).toHaveBeenCalledTimes(2);
+		await h.command("todo-audit");
+		await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(3));
+	} finally {
+		await h.close();
+	}
+});
+
 it.each(["loops", "work time"])("reports final setup failure once and honors backoff by %s", async (threshold) => {
 	const createRuntime = vi
 		.fn<() => Promise<PrivateRuntime>>()

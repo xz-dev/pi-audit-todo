@@ -93,8 +93,7 @@ function sameWindow(history: History, observation: Observation, order: ReadonlyM
 	);
 }
 
-/** Canonical commits beat delayed tool results. Entry IDs distinguish identical tasks recreated after clear. */
-export function replayAudit(entries: readonly SessionEntry[]): History {
+function replayState() {
 	const out: History = {
 		loops: 0,
 		workMs: 0,
@@ -107,8 +106,22 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 		hasOpenLoop: false,
 		emptyPeriod: { id: null, loops: 0 },
 	};
-	const pendingCalls = new Map<string, Set<string>>();
-	let drainInOpenLoop: string | undefined;
+	return {
+		out,
+		pendingCalls: new Map<string, Set<string>>(),
+		drainInOpenLoop: undefined as string | undefined,
+		readBoard: createTaskReplay(),
+		unfinished: 0,
+		order: new Map<string, number>(),
+		originalThrough: new Map<string, string | null>(),
+		frontier: null as string | null,
+	};
+}
+
+/** Canonical commits beat delayed tool results. Entry IDs distinguish identical tasks recreated after clear. */
+function appendAudit(state: ReturnType<typeof replayState>, entries: readonly SessionEntry[]): History {
+	const { out, pendingCalls, readBoard, order, originalThrough } = state;
+	let { drainInOpenLoop, unfinished, frontier } = state;
 	function observeBoard(id: string, unfinished: boolean) {
 		if (unfinished) {
 			out.emptyPeriod = undefined;
@@ -118,21 +131,13 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 			else out.emptyPeriod = { id, loops: out.loops };
 		}
 	}
-	const original = entries.some((entry) => entry.type === "custom" && entry.customType === ANSWER_ENTRY)
-		? evidence(entries)
-		: undefined;
-	const order = new Map<string, number>();
-	const originalThrough = new Map<string, string | null>();
-	let frontier: string | null = null;
-	const readBoard = createTaskReplay();
-	let unfinished = 0;
+	// An answer appended later can refer to any earlier evidence anchor.
+	const original = evidence(entries);
 	const isOpen = (task: Task) => task.status === "pending" || task.status === "in_progress";
 	for (const entry of entries) {
-		if (original) {
-			order.set(entry.id, order.size);
-			if (original.has(entry.id)) frontier = entry.id;
-			originalThrough.set(entry.id, frontier);
-		}
+		order.set(entry.id, order.size);
+		if (original.has(entry.id)) frontier = entry.id;
+		originalThrough.set(entry.id, frontier);
 		if (entry.type === "message") {
 			const msg = entry.message;
 			if (msg.role === "assistant" && ordinaryLoop(entry)) {
@@ -327,9 +332,45 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 		}
 		observeBoard(entry.id, unfinished > 0);
 	}
-	for (const [id, row] of out.observations) if (!sameWindow(out, row, order)) out.observations.delete(id);
-	out.hasOpenLoop = pendingCalls.size > 0;
-	return out;
+	state.drainInOpenLoop = drainInOpenLoop;
+	state.unfinished = unfinished;
+	state.frontier = frontier;
+	// A claimed inquiry retains this view. Filter only the view, not the ongoing replay.
+	const observations = new Map(out.observations);
+	for (const [id, row] of observations) if (!sameWindow(out, row, order)) observations.delete(id);
+	return {
+		...out,
+		items: new Map(out.items),
+		reviews: new Map(out.reviews),
+		activations: new Set(out.activations),
+		covered: new Map(out.covered),
+		observations,
+		hasOpenLoop: pendingCalls.size > 0,
+	};
+}
+
+export function replayAudit(entries: readonly SessionEntry[]): History {
+	return appendAudit(replayState(), entries);
+}
+
+/** Keep only this owner's current branch. Pi returns fresh arrays of stable session entries. */
+export function createAuditReplay() {
+	let cache: { prefix: SessionEntry[]; state: ReturnType<typeof replayState>; view: History } | undefined;
+	return (entries: readonly SessionEntry[]): History => {
+		if (cache && (entries.length < cache.prefix.length || !cache.prefix.every((entry, i) => entries[i] === entry))) {
+			cache = undefined;
+		}
+		if (cache && entries.length === cache.prefix.length) return cache.view;
+		const prefix = cache?.prefix ?? [];
+		const state = cache?.state ?? replayState();
+		// Do not reuse partially advanced state if replay throws.
+		cache = undefined;
+		const suffix = entries.slice(prefix.length);
+		const view = appendAudit(state, suffix);
+		for (const entry of suffix) prefix.push(entry);
+		cache = { prefix, state, view };
+		return view;
+	};
 }
 
 export function activeEvidenceAfter(item: ItemRevision, order: ReadonlyMap<string, number>): string | undefined {

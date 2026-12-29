@@ -31,6 +31,7 @@ import {
 	CLOCK_ENTRY,
 	type CheckCursor,
 	collectTargets,
+	createAuditReplay,
 	DELAY_ENTRY,
 	dependencyRevisions,
 	dueChecks,
@@ -164,8 +165,11 @@ type InquiryFailure = Extract<Awaited<ReturnType<typeof runPrivateInquiry>>, { e
 function failureNotice(result: InquiryFailure): string {
 	const category = result.kind === "decision-failed" ? "invalid" : result.stage === "setup" ? "setup" : "execution";
 	const error = result.kind === "decision-failed" && result.rejection ? describeInquiryRejection(result.rejection) : result.error;
+	const limited = result.kind === "execution-error" && result.forkSizeLimit;
 	return formatInquiryFailure({
-		summary: `TODO audit: private review failed after ${WHOLE_ATTEMPT_LIMIT} attempts; ${inquiryFailureSummary(category)}. No unverified result was applied.`,
+		summary: limited
+			? "TODO audit: fork size limit reached. Automatic reviews paused on this branch. Retry with /todo-audit."
+			: `TODO audit: private review failed after ${WHOLE_ATTEMPT_LIMIT} attempts; ${inquiryFailureSummary(category)}. No unverified result was applied.`,
 		error,
 		...(result.session ? { session: result.session } : {}),
 		columns: process.stdout.columns,
@@ -203,8 +207,10 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 	let awaitingInput = false;
 	let generation: string;
 	let localDelay: Baseline | undefined;
+	const oversizedAnchors = new Set<string>();
 	const retired = () => root !== token || !ctx;
-	const history = () => replayAudit(ctx?.sessionManager.getBranch() ?? []);
+	let replay = createAuditReplay();
+	const history = () => replay(ctx?.sessionManager.getBranch() ?? []);
 	const checkpoint = () => {
 		if (retired()) return;
 		const workMs = clock.at();
@@ -568,9 +574,13 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			if (!current(job) || result.kind === "cancelled") return;
 			if (result.kind === "decision") {
 				handedOff = true;
+				for (const anchor of oversizedAnchors) if (job.sourceOrder.has(anchor)) oversizedAnchors.delete(anchor);
 				settle(job, result.decision);
 			} else {
-				defer(history(), job);
+				if (result.kind === "execution-error" && result.forkSizeLimit) {
+					oversizedAnchors.add(job.anchor);
+					if (job.restore) schedule = { ...job.restore, unexamined: true };
+				} else defer(history(), job);
 				notify(failureNotice(result), "warning");
 			}
 		} catch {
@@ -698,6 +708,8 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		if (!explicit) options.onEvaluate?.({ loops: h.loops, workMs, items: due.items, omission: !!due.omission });
 		const items = explicit || due.items || !!schedule.unexamined;
 		if ((!items && !due.omission) || running) return;
+		// Appending turns cannot shrink a failed prefix. Navigation or a manual check can recover.
+		if (!explicit && oversizedAnchors.size && ctx?.sessionManager.getBranch().some((e) => oversizedAnchors.has(e.id))) return;
 		const delay = localDelay ?? h.delay;
 		if (delay && h.loops - delay.loops < CHECK_INTERVAL && workMs - delay.workMs < RETRY_WORK_MS) return;
 		const before: Schedule = { ...schedule };
@@ -846,6 +858,8 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 			checkpoint();
 			root = undefined;
 			ctx = undefined;
+			replay = createAuditReplay();
+			oversizedAnchors.clear();
 			revoke();
 			stopActivity?.();
 			stopActivity = undefined;
