@@ -131,12 +131,12 @@ describe("formatContent", () => {
 });
 
 describe("buildToolResult", () => {
-	it("envelope.details mirrors the canonical TaskDetails shape on success", () => {
-		const state = stateWith(t({ id: 1, subject: "alpha" }));
-		const env = buildToolResult("create", { subject: "alpha" }, state, { kind: "create", taskIds: [1] });
+	it("envelope.details returns only the created rows on success", () => {
+		const state = stateWith(t({ id: 1, subject: "old" }), t({ id: 2, subject: "alpha" }));
+		const env = buildToolResult("create", { subject: "alpha" }, state, { kind: "create", taskIds: [2] });
 		expect(env).toEqual({
-			content: [{ type: "text", text: "Created #1: alpha (pending)" }],
-			details: { action: "create", params: { subject: "alpha" }, tasks: state.tasks, nextId: state.nextId },
+			content: [{ type: "text", text: "Created #2: alpha (pending)" }],
+			details: { action: "create", params: { subject: "alpha" }, affected: [state.tasks[1]], nextId: state.nextId },
 		});
 	});
 

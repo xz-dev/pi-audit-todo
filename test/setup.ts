@@ -15,6 +15,8 @@ process.env.USERPROFILE = TEST_HOME;
 delete process.env.PI_CODING_AGENT_DIR;
 delete process.env.XDG_CONFIG_HOME;
 delete process.env.WEB_SEARCH_PROVIDER;
+// A test host must not join the parent Pi process as a child and suppress its own audits.
+vi.stubEnv("PI_AUDIT_TODO_ACTIVITY_DOMAIN", undefined);
 
 vi.mock("@earendil-works/pi-ai", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("@earendil-works/pi-ai")>();

@@ -1,6 +1,6 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { isTaskDetails } from "../state/replay.ts";
-import { STATE_ENTRY_TYPE, type Task, TOOL_NAME } from "../tool/types.ts";
+import { createTaskReplay } from "../state/replay.ts";
+import type { Task } from "../tool/types.ts";
 import { evidence } from "./decision.ts";
 
 export const CLOCK_ENTRY = "pi-audit-todo:clock";
@@ -93,7 +93,7 @@ function sameWindow(history: History, observation: Observation, order: ReadonlyM
 	);
 }
 
-/** Canonical snapshots beat delayed tool results. Entry IDs distinguish identical tasks recreated after clear. */
+/** Canonical commits beat delayed tool results. Entry IDs distinguish identical tasks recreated after clear. */
 export function replayAudit(entries: readonly SessionEntry[]): History {
 	const out: History = {
 		loops: 0,
@@ -124,7 +124,9 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 	const order = new Map<string, number>();
 	const originalThrough = new Map<string, string | null>();
 	let frontier: string | null = null;
-	let usingNative = false;
+	const readBoard = createTaskReplay();
+	let unfinished = 0;
+	const isOpen = (task: Task) => task.status === "pending" || task.status === "in_progress";
 	for (const entry of entries) {
 		if (original) {
 			order.set(entry.id, order.size);
@@ -268,22 +270,11 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 				}
 			}
 		}
-		const native = entry.type === "custom" && entry.customType === STATE_ENTRY_TYPE;
-		const details = native
-			? entry.data
-			: !usingNative &&
-					entry.type === "message" &&
-					entry.message.role === "toolResult" &&
-					entry.message.toolName === TOOL_NAME &&
-					!entry.message.isError
-				? entry.message.details
-				: undefined;
-		if (!isTaskDetails(details) || details.error) continue;
-		if (native) usingNative = true;
-		observeBoard(entry.id, details.action !== "clear" && details.tasks.some(
-			({ status }) => status === "pending" || status === "in_progress",
-		));
-		if (details.action === "clear") {
+		const change = readBoard(entry, out.items);
+		if (!change) continue;
+		if (change.kind === "clear") {
+			unfinished = 0;
+			observeBoard(entry.id, false);
 			out.generation = entry.id;
 			out.items.clear();
 			out.reviews.clear();
@@ -294,34 +285,47 @@ export function replayAudit(entries: readonly SessionEntry[]): History {
 			out.settled = undefined;
 			continue;
 		}
-		const group = activeGroup(out);
 		const previous = out.items;
-		out.items = new Map();
-		for (const task of details.tasks) {
+		const snapshot = change.kind === "snapshot";
+		if (snapshot) {
+			out.items = new Map();
+			unfinished = 0;
+		}
+		for (const task of change.rows) {
 			const prior = previous.get(task.id);
-			out.items.set(
-				task.id,
-				prior && JSON.stringify(prior.task) === JSON.stringify(task)
-					? prior
-					: {
-							task,
-							created: prior?.created ?? entry.id,
-							revision: entry.id,
-							...(task.status === "in_progress" && {
-								activeSince: prior?.activeSince ?? entry.id,
-								activeCutoff: prior?.activeCutoff,
-							}),
-							loops: out.loops,
-							workMs: out.workMs,
-						},
-			);
+			if (!snapshot && prior && isOpen(prior.task)) unfinished--;
+			if (isOpen(task)) unfinished++;
+			// Only legacy snapshots include unchanged rows. Preserve their original revision semantics.
+			if (snapshot && prior && same(prior.task, task)) {
+				out.items.set(task.id, prior);
+				continue;
+			}
+			const active = task.status === "in_progress";
+			if (active !== (prior?.activeSince !== undefined)) {
+				out.covered.clear();
+				out.activations.delete(task.id);
+			}
+			out.items.set(task.id, {
+				task,
+				created: prior?.created ?? entry.id,
+				revision: entry.id,
+				...(active && {
+					activeSince: prior?.activeSince ?? entry.id,
+					activeCutoff: prior?.activeCutoff,
+				}),
+				loops: out.loops,
+				workMs: out.workMs,
+			});
 		}
-		if (!same(group, activeGroup(out))) out.covered.clear();
-		for (const id of out.activations) {
-			const activeSince = out.items.get(id)?.activeSince;
-			if (!activeSince || previous.get(id)?.activeSince !== activeSince) out.activations.delete(id);
+		if (snapshot) {
+			for (const [id, item] of previous) {
+				if (out.items.has(id)) continue;
+				if (item.activeSince) out.covered.clear();
+				out.activations.delete(id);
+				out.reviews.delete(id);
+			}
 		}
-		for (const id of out.reviews.keys()) if (!out.items.has(id)) out.reviews.delete(id);
+		observeBoard(entry.id, unfinished > 0);
 	}
 	for (const [id, row] of out.observations) if (!sameWindow(out, row, order)) out.observations.delete(id);
 	out.hasOpenLoop = pendingCalls.size > 0;

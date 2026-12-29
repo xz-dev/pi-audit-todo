@@ -4,7 +4,7 @@ import { formatStatusLabel } from "../state/i18n-bridge.ts";
 import { selectTaskSubjectById } from "../state/selectors.ts";
 import type { TaskState } from "../state/state.ts";
 import { sanitizeTerminalText } from "../tool/sanitize.ts";
-import type { Task, TaskAction, TaskDetails, TaskMutationParams, TaskStatus } from "../tool/types.ts";
+import type { Task, TaskAction, TaskDetails, TaskMutationParams, TaskReceipt, TaskStatus } from "../tool/types.ts";
 
 // Re-export so legacy import paths (todo.ts, tests) continue to resolve;
 // the canonical definition lives in the i18n bridge.
@@ -140,7 +140,7 @@ export function renderTodoResult(result: ToolResultView, theme: Theme, isError =
 	const failure = failureReason(result, isError);
 	if (failure !== undefined) return new Text(theme.fg("error", failure ? `✗ ${failure}` : "✗"), 0, 0);
 
-	const status = echoedStatus(result.details as TaskDetails | undefined);
+	const status = echoedStatus(result.details as TaskDetails | TaskReceipt | undefined);
 	if (status) {
 		return new Text(theme.fg(STATUS_COLOR[status], `${STATUS_GLYPH[status]} ${formatStatusLabel(status)}`), 0, 0);
 	}
@@ -155,15 +155,18 @@ type ToolResultView = { content?: Array<{ type: string; text?: string }>; detail
  * with `isError` and the message as text content.
  */
 function failureReason(result: ToolResultView, isError: boolean): string | undefined {
-	const reducerError = (result.details as TaskDetails | undefined)?.error;
+	const reducerError = (result.details as TaskDetails | TaskReceipt | undefined)?.error;
 	if (!isError && !reducerError) return undefined;
 	const message = reducerError ?? result.content?.find((c) => c.type === "text")?.text ?? "";
 	return sanitizeTerminalText(message.split("\n")[0]);
 }
 
 /** Status the result card echoes: the task the call created, updated or deleted. */
-function echoedStatus(details: TaskDetails | undefined): TaskStatus | undefined {
-	if (!details) return undefined;
+function echoedStatus(details: TaskDetails | TaskReceipt | undefined): TaskStatus | undefined {
+	if (!details || typeof details !== "object") return undefined;
+	if ("affected" in details) {
+		return details.action !== "get" && Array.isArray(details.affected) ? details.affected.at(-1)?.status : undefined;
+	}
 	const params = details.params as TaskMutationParams;
 	switch (details.action) {
 		case "create":

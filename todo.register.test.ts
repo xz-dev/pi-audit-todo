@@ -2,7 +2,17 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { createMockCtx, createMockPi, makeTheme } from "@juicesharp/rpiv-test-utils";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { __resetState, registerTodoTool, setActiveRenderSession, type TaskDetails, TOOL_NAME } from "./todo.ts";
+import { isTaskDetails } from "./state/replay.ts";
+import {
+	__resetState,
+	commitTodo,
+	getNextId,
+	getTodos,
+	registerTodoTool,
+	setActiveRenderSession,
+	type TaskReceipt,
+	TOOL_NAME,
+} from "./todo.ts";
 import { STATE_ENTRY_TYPE } from "./tool/types.ts";
 
 const theme = makeTheme() as unknown as Theme;
@@ -79,7 +89,7 @@ describe("registerTodoTool — execute mutates module state", () => {
 	it("create → list returns the seeded row", async () => {
 		const { tool } = setup();
 		const r1 = await call(tool, { action: "create", subject: "first" });
-		expect((r1!.details as TaskDetails).action).toBe("create");
+		expect((r1!.details as TaskReceipt).action).toBe("create");
 		const r2 = await call(tool, { action: "list" });
 		expect(r2?.content[0]).toMatchObject({ text: expect.stringContaining("first") });
 	});
@@ -93,8 +103,8 @@ describe("registerTodoTool — execute mutates module state", () => {
 		expect(r?.content[0]).toMatchObject({
 			text: "Created #1: Inspect existing implementation (pending)\nCreated #2: Add tests for batch create (pending)",
 		});
-		const d = r?.details as TaskDetails;
-		expect(d.tasks.map((t) => t.subject)).toEqual(["Inspect existing implementation", "Add tests for batch create"]);
+		const d = r?.details as TaskReceipt;
+		expect(d.affected.map((t) => t.subject)).toEqual(["Inspect existing implementation", "Add tests for batch create"]);
 		expect(d.nextId).toBe(3);
 	});
 
@@ -103,14 +113,16 @@ describe("registerTodoTool — execute mutates module state", () => {
 		await call(tool, { action: "create", subject: "a" });
 		await call(tool, { action: "create", subject: "b" });
 		const r = await call(tool, { action: "clear" });
-		const d = r?.details as TaskDetails;
-		expect(d.tasks).toEqual([]);
+		const d = r?.details as TaskReceipt;
+		expect(d.affected).toEqual([]);
 		expect(d.nextId).toBe(1);
+		expect(getTodos("test-session")).toEqual([]);
+		expect(getNextId("test-session")).toBe(1);
 	});
 });
 
 describe("registerTodoTool — execute persists a state entry for every state change", () => {
-	it("appends the call's details snapshot as a state entry on create / update / delete / clear", async () => {
+	it("appends only the affected rows as a canonical delta on create / update / delete / clear", async () => {
 		const { tool, captured } = setup();
 		const results = [
 			await call(tool, { action: "create", subject: "a" }),
@@ -119,10 +131,57 @@ describe("registerTodoTool — execute persists a state entry for every state ch
 			await call(tool, { action: "clear" }),
 		];
 		expect(captured.entries.map((e) => e.customType)).toEqual(Array(4).fill(STATE_ENTRY_TYPE));
-		expect(captured.entries.map((e) => e.data)).toEqual(results.map((r) => r?.details));
-		const cleared = captured.entries.at(-1)?.data as TaskDetails;
-		expect(cleared.tasks).toEqual([]);
-		expect(cleared.nextId).toBe(1);
+		const row = { id: 1, subject: "a" };
+		expect(captured.entries.map((e) => e.data)).toEqual([
+			{ delta: "create", rows: [{ ...row, status: "pending" }], nextId: 2 },
+			{ delta: "update", rows: [{ ...row, status: "in_progress" }], nextId: 2 },
+			{ delta: "delete", rows: [{ ...row, status: "deleted" }], nextId: 2 },
+			{ delta: "clear", rows: [], nextId: 1 },
+		]);
+		for (const result of results) expect(isTaskDetails(result?.details)).toBe(false);
+	});
+
+	it("keeps unrelated tasks out of writes, get, no-ops and errors even on a large board", async () => {
+		const { tool, captured } = setup();
+		const tasks = Array.from({ length: 500 }, (_, i) => ({ subject: `unrelated-${i}`, description: "x".repeat(500) }));
+		await call(tool, { action: "create", tasks });
+		captured.entries.length = 0;
+		const results = [
+			await call(tool, { action: "create", subject: "focus" }),
+			await call(tool, { action: "update", id: 501, owner: "me" }),
+			await call(tool, { action: "update", id: 501, owner: "me" }),
+			await call(tool, { action: "get", id: 501 }),
+			await call(tool, { action: "delete", id: 501 }),
+			await call(tool, { action: "delete", id: 501 }),
+		];
+		expect(results[3]?.details).toMatchObject({ affected: [{ id: 501, subject: "focus", owner: "me" }], nextId: 502 });
+		expect(captured.entries).toHaveLength(3);
+		const serialized = JSON.stringify([captured.entries, results]);
+		expect(serialized).not.toContain("unrelated-");
+		expect(serialized.length).toBeLessThan(3000);
+		const list = await call(tool, { action: "list", status: "completed" });
+		expect(isTaskDetails(list?.details) && list.details.tasks).toHaveLength(501);
+	});
+
+	it("keeps tool-result edits out of the live board and canonical replay rows", async () => {
+		const { tool, captured } = setup();
+		const created = await call(tool, { action: "create", subject: "keep", metadata: { tags: ["before"] } });
+		const receipt = created?.details as TaskReceipt;
+		receipt.affected[0].subject = "changed";
+		receipt.affected.length = 0;
+		const list = await call(tool, { action: "list" });
+		if (!isTaskDetails(list?.details)) throw new Error("Missing list snapshot");
+		list.details.tasks[0].metadata!.tags = [];
+		const expected = [{ id: 1, subject: "keep", status: "pending", metadata: { tags: ["before"] } }];
+		expect(getTodos("test-session")).toEqual(expected);
+		expect(captured.entries[0].data).toMatchObject({ rows: expected });
+	});
+
+	it("does not publish a mutation when the canonical append fails", () => {
+		const pi = { appendEntry: () => { throw new Error("append failed"); } };
+		expect(() => commitTodo(pi, "test-session", "create", { subject: "lost" })).toThrow("append failed");
+		expect(getTodos("test-session")).toEqual([]);
+		expect(getNextId("test-session")).toBe(1);
 	});
 
 	it("appends nothing for reads, failures, or a no-effect update", async () => {

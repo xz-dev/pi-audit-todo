@@ -53,6 +53,7 @@ describe("isTaskDetails — defensive type guard", () => {
 			{ blockedBy: "#2" },
 			{ blockedBy: ["2"] },
 			{ owner: {} },
+			{ completedSeq: "bad" },
 			{ metadata: "m" },
 		]) {
 			expect(isTaskDetails({ tasks: [taskFixture(1, "x", extra as never)], nextId: 2 }), JSON.stringify(extra)).toBe(
@@ -269,5 +270,49 @@ describe("replayFromBranch — state entries", () => {
 		const fixture = taskFixture(1, "original");
 		const ctx = createMockCtx({ branch: [stateEntry(snap([fixture], 2))] });
 		expect(replayFromBranch(ctx).tasks[0]).not.toBe(fixture);
+	});
+});
+
+describe("replayFromBranch — canonical deltas", () => {
+	const replay = (branch: unknown[]) => replayFromBranch({ sessionManager: { getBranch: () => branch } });
+	const first = taskFixture(1, "old");
+	const second = taskFixture(2, "second", { blockedBy: [1] });
+	const third = taskFixture(3, "third");
+	const batch = stateEntry({ delta: "create", rows: [second, third], nextId: 4 });
+
+	it.each([todoResult, stateEntry])("extends either legacy base, preserving order across forks and later snapshots", (base) => {
+		const done = { ...second, status: "completed", completedSeq: 7 };
+		const left = [base(snap([first], 2)), batch, stateEntry({ delta: "update", rows: [done], nextId: 4 })];
+		const deleted = { ...first, status: "deleted" };
+		const right = [...left, stateEntry({ delta: "delete", rows: [deleted], nextId: 4 }), todoResult(snap([], 1))];
+		expect(replay(right)).toEqual({ tasks: [deleted, done, third], nextId: 4 });
+		expect(replay(left)).toEqual({ tasks: [first, done, third], nextId: 4 });
+		expect(replay(left).tasks[1]).not.toBe(done);
+		expect(replay([...right, stateEntry(snap([first], 2)), batch])).toEqual({ tasks: [first, second, third], nextId: 4 });
+		const cleared = [...left, stateEntry({ delta: "clear", rows: [], nextId: 1 })];
+		expect(replay(cleared)).toEqual({ tasks: [], nextId: 1 });
+		expect(replay([...cleared, stateEntry({ delta: "create", rows: [first], nextId: 2 })])).toEqual({ tasks: [first], nextId: 2 });
+	});
+
+	it("rejects malformed deltas atomically without suppressing the legacy fallback", () => {
+		const malformed = [
+			{ delta: "create", rows: [first, "[array truncated]"], nextId: 3 },
+			{ delta: "create", rows: [first, first], nextId: 3 },
+			{ delta: "create", rows: [first], nextId: 9 },
+			{ delta: "update", rows: [first], nextId: 1 },
+			{ delta: "clear", rows: [first], nextId: 1 },
+			{ delta: "clear", rows: [], nextId: 2 },
+			{ delta: "unknown", rows: [], nextId: 1 },
+		].map(stateEntry);
+		const branch = [...malformed, todoResult(snap([first], 2)), batch];
+		expect(replay([
+			...branch,
+			stateEntry({ delta: "update", rows: [{ ...second, completedSeq: "bad" }], nextId: 4 }),
+			stateEntry({ delta: "update", rows: [{ ...first, blockedBy: "bad" }], nextId: 4 }),
+			stateEntry({ delta: "clear", rows: [first], nextId: 1 }),
+			stateEntry({ delta: "clear", rows: [], nextId: 1, error: "failed" }),
+			stateEntry({ action: "clear", tasks: [first], nextId: 1 }),
+			stateEntry({ delta: "invalid", tasks: [], nextId: 1 }),
+		])).toEqual({ tasks: [first, second, third], nextId: 4 });
 	});
 });

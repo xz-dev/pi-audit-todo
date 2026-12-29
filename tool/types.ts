@@ -24,7 +24,7 @@ export const TOOL_LABEL = "Todo";
 export const COMMAND_NAME = "todos";
 
 /**
- * Custom session-entry type carrying the `details` snapshot of every
+ * Custom session-entry type carrying the canonical delta of every
  * state-changing `todo` call — the replay source that survives calls made
  * through another tool (`ctx.executeTool`, e.g. Pi's codemode), whose results
  * never land on the branch as standalone `toolResult` messages. Persistence key
@@ -59,18 +59,13 @@ export interface Task {
 	/**
 	 * Monotonically increasing completion order — assigned by the reducer when a
 	 * task transitions into `completed` (never reassigned, never cleared).
-	 * Persisted via the snapshot envelope, so recency survives replay. Older
+	 * Persisted with the task, so recency survives replay. Older
 	 * snapshots may lack it; readers rank missing as oldest (tie-break by id).
 	 */
 	completedSeq?: number;
 }
 
-/**
- * Persistence + replay snapshot. Every successful `todo` tool call returns this
- * shape under `details`; `state/replay.ts` reads the latest one from the branch
- * to reconstruct module state. Field order and field names are pinned by
- * cross-version replay compatibility.
- */
+/** Full board returned by list and stored by older releases for every call. */
 export interface TaskDetails {
 	action: TaskAction;
 	params: Record<string, unknown>;
@@ -78,6 +73,9 @@ export interface TaskDetails {
 	nextId: number;
 	error?: string;
 }
+
+/** Partial results must never look like a legacy { tasks, nextId } snapshot. */
+export type TaskReceipt = Omit<TaskDetails, "tasks"> & { affected: Task[] };
 
 /**
  * Open-shape input bag the reducer accepts. Stays an interface so the index

@@ -365,3 +365,48 @@ it("uses an isolated activity transport; a child reports and disconnects without
 		await main.close();
 	}
 });
+
+it("keeps delta history equivalent to snapshots through active edits, reviews, drain, clear and id reuse", () => {
+	const entry = (id: string, data: unknown, customType = "rpiv-todo-state"): SessionEntry => ({
+		id, parentId: null, timestamp: "", type: "custom", customType, data,
+	});
+	const first = { id: 1, subject: "first", status: "in_progress" };
+	const second = { id: 2, subject: "second", status: "pending", blockedBy: [1] };
+	const third = { id: 3, subject: "third", status: "pending" };
+	const active = { ...second, status: "in_progress" };
+	const edited = { ...active, description: "updated" };
+	const done = { ...edited, status: "completed", completedSeq: 1 };
+	const deleted = { ...first, status: "deleted" };
+	const last = { ...third, status: "completed", completedSeq: 2 };
+	const history = (deltas: boolean) => {
+		const write = (id: string, action: string, rows: unknown[], tasks: unknown[]) =>
+			entry(id, { ...(deltas ? { delta: action, rows } : { action, tasks }), nextId: tasks.length + 1 });
+		return [
+			entry("base", { action: "update", tasks: [first], nextId: 2 }),
+			write("batch", "create", [second, third], [first, second, third]),
+			write("start", "update", [active], [first, active, third]),
+			entry("tracking", { generation: "initial", ids: [1, 2], track: true }, SETTLED_ENTRY),
+			entry("review", [{ id: 2, revision: "start", loops: 0, workMs: 0 }], REVIEW_ENTRY),
+			write("edit", "update", [edited], [first, edited, third]),
+			entry("answer", {
+				generation: "initial", anchor: "edit", group: [[1, "base"], [2, "start"]], covered: [[2, "edit"]],
+				observations: [{ id: 2, revision: "edit", after: "review", dependencies: [[1, "base"]], group: [], frontier: null }],
+			}, ANSWER_ENTRY),
+			write("delete", "delete", [deleted], [deleted, edited, third]),
+			write("done", "update", [done], [deleted, done, third]),
+			write("drain", "update", [last], [deleted, done, last]),
+			write("reset", "clear", [], []),
+			write("reuse", "create", [{ ...first, status: "pending" }], [{ ...first, status: "pending" }]),
+		];
+	};
+	const deltas = history(true);
+	const snapshots = history(false);
+	for (let i = 1; i <= deltas.length; i++) {
+		expect(replayAudit(deltas.slice(0, i)), deltas[i - 1].id).toEqual(replayAudit(snapshots.slice(0, i)));
+	}
+	expect(replayAudit(deltas.slice(0, 7)).observations.has(2)).toBe(true);
+	expect(replayAudit(deltas.slice(0, 8)).observations.size).toBe(0);
+	expect(replayAudit(deltas.slice(0, 10)).emptyPeriod).toEqual({ id: "drain", loops: 0 });
+	expect(replayAudit(deltas).generation).toBe("reset");
+	expect(replayAudit(deltas).items.get(1)?.created).toBe("reuse");
+});

@@ -21,11 +21,9 @@ overlay off. It then draws nothing, while the `todo` tool and `/todos` keep
 working.
 
 Task state is partitioned by session id, so parallel sessions cannot read or
-overwrite each other's lists. Nothing is written to disk: on session start,
-compaction, and session-tree changes, the list is rebuilt by walking the branch
-and taking the last saved snapshot, which replaces the whole list
-(last-write-wins). See [tool-schema.md](./tool-schema.md#persistence) for where
-snapshots are saved.
+overwrite each other's lists. On session start, compaction and session-tree
+changes, the list is rebuilt from the selected branch's saved changes and
+legacy snapshots. See [tool-schema.md](./tool-schema.md#persistence).
 
 ## Anatomy of a row
 

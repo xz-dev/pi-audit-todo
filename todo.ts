@@ -49,7 +49,7 @@ export { isTransitionValid } from "./state/invariants.ts";
 export { applyTaskMutation } from "./state/state-reducer.ts";
 export { __resetState, getNextId, getTodos, setActiveRenderSession, sid } from "./state/store.ts";
 export { deriveBlocks, detectCycle } from "./state/task-graph.ts";
-export type { Task, TaskAction, TaskDetails, TaskStatus } from "./tool/types.ts";
+export type { Task, TaskAction, TaskDetails, TaskReceipt, TaskStatus } from "./tool/types.ts";
 export { TOOL_NAME } from "./tool/types.ts";
 
 // ---------------------------------------------------------------------------
@@ -84,10 +84,10 @@ export function commitTodo(
 	const { state, op } = applyTaskMutation(before, action, params);
 	const toolResult = buildToolResult(action, params, state, op);
 	// Nested tool calls have no standalone tool result. Persist the canonical
-	// snapshot before publishing the live state, for both tool and audit writes.
-	if (changesState(op)) {
+	// delta before publishing the live state, for both tool and audit writes.
+	if (changesState(op) && "affected" in toolResult.details) {
 		beforeCommit();
-		pi.appendEntry(STATE_ENTRY_TYPE, toolResult.details);
+		pi.appendEntry(STATE_ENTRY_TYPE, { delta: op.kind, rows: toolResult.details.affected, nextId: state.nextId });
 		commitState(sessionId, state);
 	}
 	return { before, state, op, toolResult };
@@ -108,8 +108,9 @@ export function registerTodoTool(pi: ExtensionAPI, beforeCommit?: (sessionId: st
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const id = sid(ctx);
-			return commitTodo(pi, id, params.action, params as TaskMutationParams, undefined, () => beforeCommit?.(id))!
-				.toolResult;
+			const { toolResult } = commitTodo(pi, id, params.action, params, undefined, () => beforeCommit?.(id))!;
+			// A tool_result hook or nested caller may edit its copy, not the live tasks or replay rows.
+			return { content: toolResult.content, details: structuredClone(toolResult.details) };
 		},
 
 		// renderCall reflects the FOREGROUND slot, not the calling session's. Pi's

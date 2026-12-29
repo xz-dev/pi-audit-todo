@@ -99,10 +99,11 @@ tasks' `blockedBy` arrays.
 ```ts
 {
   content: [{ type: "text", text: string }], // human-readable summary of the op
-  details: {                                 // full snapshot — replay reads this back
+  details: {
     action: TaskAction,
     params: Record<string, unknown>,
-    tasks: Array<{
+    tasks?: Task[],                          // list only: full board, including tombstones
+    affected?: Array<{                       // all other calls: only the relevant rows
       id: number,
       subject: string,
       description?: string,
@@ -111,6 +112,7 @@ tasks' `blockedBy` arrays.
       blockedBy?: number[],
       owner?: string,
       metadata?: Record<string, unknown>,
+      completedSeq?: number,
     }>,
     nextId: number,
     error?: string,                          // present only on a rejected call
@@ -118,22 +120,27 @@ tasks' `blockedBy` arrays.
 }
 ```
 
+Use `list` for a structured board snapshot (`details.tasks`). Its filters apply to
+text only. Other calls now return `details.affected` instead: the created batch,
+the single requested or updated task (including a no-op), a deleted tombstone,
+or an empty array for `clear` and errors. Consumers that previously read the
+whole board from every result should explicitly call `list` instead.
+
 ## Persistence
 
-`details` is the persistence format. Every successful call embeds the complete
-post-mutation snapshot. Every call that changes the list (`create`, `delete`,
-`clear`, or an `update` that changed something) also saves the same `details`
-object as a `rpiv-todo-state` custom entry on the session branch. Custom entries
-are never sent to the model.
+Before publishing a change, the extension appends one `rpiv-todo-state` custom
+entry to the current session branch. Its data is `{ delta, rows, nextId }`:
+`create` saves all new rows together, `update` and `delete` save one complete
+replacement row, and `clear` saves no rows and resets `nextId` to 1. Reads,
+rejections and no-op updates append no state entry. Private audit writes and
+nested calls (including codemode, which has no standalone `todo` result) use
+the same commit path. Custom entries are not sent to the model.
 
-The custom entry matters when `todo` is called from another tool, such as a Pi
-codemode script: Pi records that call only as a short summary on the outer
-tool's result, so its own `details` never reach the branch.
-
-The session-lifecycle handlers rebuild state by walking the branch and taking
-the last `rpiv-todo-state` snapshot. Sessions saved before these entries existed
-fall back to the last `todo` tool result's `details`. Either way, tasks survive
-`/reload`, `/resume`, `/tree` and compaction without any disk writes.
+On reload, resume, tree changes and compaction, replay applies these records
+in branch order. Older custom snapshots still replace the board. Legacy `todo`
+result snapshots can seed a branch until its first valid custom state entry;
+a delayed result cannot override a commit. Existing history is not rewritten
+or shrunk. Older extension versions do not understand deltas.
 
 ## Content strings
 

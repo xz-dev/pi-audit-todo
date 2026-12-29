@@ -2,7 +2,7 @@ import type { TaskState } from "../state/state.ts";
 import type { Op } from "../state/state-reducer.ts";
 import { deriveBlocks } from "../state/task-graph.ts";
 import { sanitizeTerminalText } from "./sanitize.ts";
-import type { Task, TaskAction, TaskDetails, TaskMutationParams } from "./types.ts";
+import type { Task, TaskAction, TaskDetails, TaskMutationParams, TaskReceipt } from "./types.ts";
 
 /**
  * Format a single task as a `[status] #id subject [(activeForm)] [⛓ #dep,…]`
@@ -77,26 +77,33 @@ export function formatContent(op: Op, state: TaskState): string {
 	}
 }
 
-/**
- * Build the LLM-facing tool envelope after the store has committed the
- * reducer's new state. `details` is the persistence + replay snapshot —
- * `state/replay.ts` consumes this exact shape on session lifecycle events.
- *
- * Mirrors `packages/rpiv-ask-user-question/tool/response-envelope.ts:13-47`.
- */
+function affectedTasks(op: Op, state: TaskState): Task[] {
+	switch (op.kind) {
+		case "create":
+			return state.tasks.slice(-op.taskIds.length);
+		case "update":
+		case "delete":
+			return [state.tasks.find((task) => task.id === op.id)!];
+		case "get":
+			return [op.task];
+		default:
+			return [];
+	}
+}
+
+/** Only explicit list calls return the entire board. */
 export function buildToolResult(
 	action: TaskAction,
 	params: TaskMutationParams,
 	state: TaskState,
 	op: Op,
-): { content: Array<{ type: "text"; text: string }>; details: TaskDetails } {
-	const text = formatContent(op, state);
-	const details: TaskDetails = {
+): { content: Array<{ type: "text"; text: string }>; details: TaskDetails | TaskReceipt } {
+	const details = {
 		action,
-		params: params as Record<string, unknown>,
-		tasks: state.tasks,
+		params,
+		...(op.kind === "list" ? { tasks: state.tasks } : { affected: affectedTasks(op, state) }),
 		nextId: state.nextId,
 		...(op.kind === "error" ? { error: op.message } : {}),
 	};
-	return { content: [{ type: "text", text }], details };
+	return { content: [{ type: "text", text: formatContent(op, state) }], details };
 }
