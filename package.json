@@ -78,12 +78,12 @@
 		"pi-extension-utils"
 	],
 	"allowScripts": {
-		"github:xz-dev/pi-extension-utils#51587535e7eec51c9232a0143a21757f48d50af4": true
+		"https://github.com/xz-dev/pi-extension-utils/archive/51587535e7eec51c9232a0143a21757f48d50af4.tar.gz": true
 	},
 	"dependencies": {
 		"@juicesharp/rpiv-config": "^2.16.0",
-		"pi-extension-utils": "github:xz-dev/pi-extension-utils#51587535e7eec51c9232a0143a21757f48d50af4",
-		"private-inquiry-subagents-runtime": "github:nicobailon/pi-subagents#ada4dc147625ea31552940842c69357b9e1c5483"
+		"pi-extension-utils": "https://github.com/xz-dev/pi-extension-utils/archive/51587535e7eec51c9232a0143a21757f48d50af4.tar.gz",
+		"private-inquiry-subagents-runtime": "https://github.com/nicobailon/pi-subagents/archive/ada4dc147625ea31552940842c69357b9e1c5483.tar.gz"
 	},
 	"devDependencies": {
 		"@earendil-works/pi-ai": "1.5.2",
