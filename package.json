@@ -78,22 +78,25 @@
 		"pi-extension-utils"
 	],
 	"allowScripts": {
-		"https://github.com/xz-dev/pi-extension-utils/archive/51587535e7eec51c9232a0143a21757f48d50af4.tar.gz": true
+		"https://github.com/xz-dev/pi-extension-utils/archive/4340181388cd184de116989ecdd74824be2898bc.tar.gz": true
 	},
 	"dependencies": {
 		"@juicesharp/rpiv-config": "^2.16.0",
-		"pi-extension-utils": "https://github.com/xz-dev/pi-extension-utils/archive/51587535e7eec51c9232a0143a21757f48d50af4.tar.gz",
+		"pi-extension-utils": "https://github.com/xz-dev/pi-extension-utils/archive/4340181388cd184de116989ecdd74824be2898bc.tar.gz",
 		"private-inquiry-subagents-runtime": "https://github.com/nicobailon/pi-subagents/archive/ada4dc147625ea31552940842c69357b9e1c5483.tar.gz"
 	},
 	"devDependencies": {
-		"@earendil-works/pi-ai": "1.5.2",
-		"@earendil-works/pi-coding-agent": "1.5.2",
-		"@earendil-works/pi-tui": "1.5.2",
+		"@earendil-works/pi-ai": "1.12.0",
+		"@earendil-works/pi-coding-agent": "1.12.0",
+		"@earendil-works/pi-tui": "1.12.0",
 		"@juicesharp/rpiv-i18n": "^2.16.0",
 		"@juicesharp/rpiv-workflow": "^2.16.0",
-		"@types/node": "22.20.1",
-		"typescript": "6.0.3",
-		"vitest": "4.1.10"
+		"@types/node": "26.6.12",
+		"typescript": "7.1.2",
+		"vitest": "5.1.2"
+	},
+	"overrides": {
+		"minimatch@11.0.13": "11.0.31"
 	},
 	"engines": {
 		"node": ">=22.19.0"
