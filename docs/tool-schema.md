@@ -1,8 +1,6 @@
 # `todo` tool reference
 
-Complete parameter schema, status machine, response envelope, and error strings
-for the `todo` tool registered by
-[`@juicesharp/rpiv-todo`](https://www.npmjs.com/package/@juicesharp/rpiv-todo).
+Parameters, task states, results, and errors for the `todo` tool in `pi-audit-todo`.
 
 ## Actions
 

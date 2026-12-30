@@ -1,8 +1,6 @@
 # Configuration reference
 
-Every option
-[`@juicesharp/rpiv-todo`](https://www.npmjs.com/package/@juicesharp/rpiv-todo)
-reads, where the file lives, and exactly what happens when a value is wrong.
+`pi-audit-todo` uses the following optional settings.
 
 ## Where the file lives
 
@@ -24,7 +22,7 @@ Both files missing means every default applies. Malformed JSON prints a
 a non-object value (`null`, a string, a number, a boolean) is silently treated as
 `{}` — no warning.
 
-`rpiv-todo` never writes this file — you create and edit it yourself, and the
+`pi-audit-todo` never writes this file — you create and edit it yourself, and the
 extension only reads it.
 
 ## Example
@@ -43,12 +41,16 @@ extension only reads it.
 }
 ```
 
+## `audit.enabled`
+
+[Background reviews](reviews.md) are on by default. To keep only the checklist, set
+`{"audit":{"enabled":false}}` and reload Pi. This also disables manual reviews.
+
 ## `maxWidgetLines`
 
-**Default `12`.** The content-row budget for the overlay — the heading row and,
-on overflow, the `… N earlier` / `… N later` marker rows all count against it.
-Only the trailing
-blank spacer sits outside the budget, so `12` renders up to 13 terminal rows.
+**Default `12`.** The compact panel counts the heading and overflow labels
+against this limit. A blank spacer sits below it. In fullscreen you can
+[expand an individual section](overlay.md#overflow) beyond this limit.
 
 - `0` turns the overlay off. The `todo` tool and `/todos` keep working, and
   Pi's tool-output expansion mode does not bring the panel back.
@@ -106,8 +108,9 @@ guideline bullets are used.
 | --- | --- |
 | `XDG_CONFIG_HOME` | Relocates the config directory, as described above. |
 | `HOME` | Anchors `~/.config` when `XDG_CONFIG_HOME` does not apply. |
+| `PI_AUDIT_TODO_DISABLE` | Set to `1` to disable reviews without changing the config file. |
 
-`rpiv-todo` reads no environment variables of its own. If you have
+If you have
 [`@juicesharp/rpiv-i18n`](https://www.npmjs.com/package/@juicesharp/rpiv-i18n)
 installed, that package has its own locale configuration and its own env-var
 chain — see its README.

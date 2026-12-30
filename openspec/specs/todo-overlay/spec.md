@@ -2,9 +2,54 @@
 
 ## Purpose
 
-Make the TODO overlay easy to reopen while preserving keyboard access and ordinary terminal mouse behavior.
+Make the TODO overlay and its hidden task sections easy to open while preserving keyboard access and ordinary terminal mouse behavior.
 
 ## Requirements
+
+### Requirement: Show unfinished work in each hidden section
+Each overflow label SHALL count all tasks hidden by that label. It SHALL append nonzero processing and pending counts, in that order, in parentheses. Completed tasks SHALL contribute only to the total. Deleted tasks and completions that no longer appear in the panel SHALL NOT contribute to any count.
+
+#### Scenario: Hidden tasks have mixed statuses
+- **WHEN** one label hides one task in progress, two pending tasks and two completed tasks
+- **THEN** the English label shows `+5 more (1 processing, 2 pending)`.
+
+#### Scenario: Omit zero counts
+- **WHEN** the earlier section hides three completed tasks and the later section hides two pending tasks
+- **THEN** the English labels show `… 3 earlier` and `… 2 later (2 pending)`.
+
+### Requirement: Toggle one overflow section in fullscreen
+In fullscreen the panel SHALL allow a plain left click on an overflow label to reveal its tasks. It SHALL place a Hide control at the start of the section. Clicking Hide SHALL fold only that section. Each control SHALL use its displayed columns, including the prefix and any truncation marker. Opening a section SHALL NOT change tasks or Pi's global tool expansion setting.
+
+#### Scenario: Open and close separate sections
+- **WHEN** the user opens both the earlier and later sections and clicks Hide above the later tasks
+- **THEN** only the later tasks fold back. The earlier tasks stay visible.
+
+#### Scenario: Reveal a combined section
+- **WHEN** one label covers tasks on both sides of a visible task, or additional active tasks and the rest of the list
+- **THEN** opening it makes every represented task reachable once in panel order. Hiding it restores the compact view.
+
+#### Scenario: Respect terminal mode and unrelated input
+- **WHEN** the terminal is in regular mode
+- **THEN** counts still appear without click affordances. In fullscreen, task clicks, clicks beyond the displayed controls, modified clicks, non-left buttons and drags pass through.
+
+#### Scenario: Return to the compact layout
+- **WHEN** the panel closes, Pi expands all tools, or a section disappears as tasks change
+- **THEN** the affected sections return folded the next time their overflow labels appear.
+
+### Requirement: Scroll an expanded section that does not fit
+In fullscreen, an expanded section that cannot fit SHALL keep Hide and its current range visible above the revealed tasks. The mouse wheel over the section's task rows SHALL scroll only that section. The range SHALL stay within the current task count after resizing or task changes.
+
+#### Scenario: Reach the last task and return
+- **WHEN** the section shows `Hide 16   ↕ 1–4/16` and the user scrolls down over its tasks
+- **THEN** the user can reach `13–16/16`, scroll back to the first four tasks, and click Hide without changing the board.
+
+#### Scenario: Use a large wheel step or change the editor height
+- **WHEN** the configured wheel step is larger than the visible section, or a multiline draft changes the space above the editor
+- **THEN** a wheel event advances by at most one visible page, and the user can still reach the final task and the Hide control.
+
+#### Scenario: Pass the wheel through elsewhere
+- **WHEN** the pointer is outside a scrollable section's tasks, or all tasks in that section fit
+- **THEN** the panel leaves the wheel event to Pi.
 
 ### Requirement: Expand the TODO overlay by clicking the collapsed hint
 In a Pi fullscreen TUI that supports widget mouse input, the collapsed TODO overlay SHALL show a clickable expand hint. An unmodified left click within the displayed span of the hint (including its prefix) SHALL expand the panel once; the hint row SHALL NOT act as an expand control when the panel is open. An unmodified left click within the displayed span of the heading (including its icon and task count) SHALL toggle either state.
@@ -39,4 +84,4 @@ In a Pi fullscreen TUI that supports widget mouse input, the collapsed TODO over
 
 #### Scenario: Requirement statement continued
 - **WHEN** the conditions already stated for this requirement hold
-- **THEN** Each span SHALL cover the terminal columns from its first displayed glyph through its last, including any truncation marker. A click to the right of either span SHALL NOT toggle the panel or be consumed by the TODO widget. Modified clicks, other buttons, wheel, drag, task rows, and blank spacer rows SHALL retain their existing behavior.
+- **THEN** Each span SHALL cover the terminal columns from its first displayed glyph through its last, including any truncation marker. A click to the right of either span SHALL NOT toggle the panel or be consumed by the TODO widget. Modified clicks, other buttons, drags and blank spacer rows SHALL retain their existing behavior. Wheel events SHALL pass through except over the task rows of a scrollable section.

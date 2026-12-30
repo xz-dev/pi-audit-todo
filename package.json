@@ -1,7 +1,7 @@
 {
 	"name": "pi-audit-todo",
 	"version": "0.1.0",
-	"description": "A persistent TODO board for Pi with private background reviews and verified writeback.",
+	"description": "See what Pi is working on, resume your checklist, and catch missed steps.",
 	"keywords": [
 		"pi-package",
 		"pi-extension",

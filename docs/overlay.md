@@ -1,9 +1,6 @@
-# Overlay and `/todos` display
+# Todo panel and `/todos`
 
-How
-[`@juicesharp/rpiv-todo`](https://www.npmjs.com/package/@juicesharp/rpiv-todo)
-renders the task list — when the overlay appears, what each glyph means, how
-overflow is trimmed, and which strings localize.
+The `pi-audit-todo` panel shows current work above the editor. Use `/todos` to see the full list, including older completions.
 
 ## When the overlay exists
 
@@ -29,9 +26,9 @@ legacy snapshots. See [tool-schema.md](./tool-schema.md#persistence).
 
 ```
 ● Todos (2/5)
+├─ ◐ Create DemoTodoRepository (creating the repository)
 ├─ ✓ Create DemoTodo domain entity
 ├─ ✓ Create IDemoTodoRepository interface
-├─ ◐ Create DemoTodoRepository (creating the repository)
 ├─ ○ Register DI bindings
 └─ ○ Add integration tests
 ```
@@ -39,8 +36,8 @@ legacy snapshots. See [tool-schema.md](./tool-schema.md#persistence).
 - **Heading** — `● Todos (done/total)` in the accent color while any task is
   `pending` or `in_progress`; `○ Todos (done/total)` dimmed once everything is
   completed.
-- **Glyphs** — `○` pending, `◐` in_progress, `✓` completed, `✗` deleted.
-  Completed and deleted subjects render dim and struck through.
+- **Glyphs** — `○` pending, `◐` in progress, `✓` completed. Completed tasks
+  appear dimmed and struck through. Deleted tasks do not appear.
 - **activeForm** — appended dim in parentheses, only while the task is
   `in_progress`.
 - **Dependencies** — appended as `⛓ #1,#2` when the task has a `blockedBy` set.
@@ -54,14 +51,24 @@ Rows longer than the terminal width are truncated with `…`.
 
 ## Overflow
 
-The content-row budget is `maxWidgetLines` (default `12`), and the heading counts
-against it. Before the window is laid out, every `in_progress` task is hoisted
-into an **active strip** rendered directly under the heading — parallel work
-always stays visible instead of hiding behind the `… N later` marker. The
-strip spends its own rows out of the same budget, so the window over the
-remaining tasks gets `budget - strip height` rows. When the strip itself is
-taller than the budget, only the first `budget - 2` active rows render, the
-last row reports `… N more active`, and no other tasks are shown.
+In fullscreen, click `▸ … 2 later (1 pending)` to reveal those two tasks.
+Click `▾ Hide 2` **above** them to fold them back. If there is also an
+`earlier` section, it stays as you left it. Clicking a task does nothing.
+
+When a section is too tall, the **Hide** row stays at the top and shows a
+range, such as `↕ 1–4/16`. Move the pointer over the revealed tasks and
+scroll to see the rest. Scroll outside that section to move the conversation.
+
+The first number counts every hidden task in that section. Parentheses show
+only unfinished work, for example `+5 more (1 processing, 2 pending)` when
+the other two tasks are complete. Zero counts and empty parentheses disappear.
+
+The compact panel uses up to `maxWidgetLines` rows (default `12`), including
+the heading and overflow labels. With enough space, eleven tasks fit without
+a label. With 12 pending tasks, the panel shows the first 10 and a label for
+the last two. Short screens and multiline input can reduce the visible rows.
+Tasks in progress normally appear first. If there are too many, one `+N more`
+label covers the remaining active tasks and all other hidden rows.
 
 When the remaining tasks still overflow what is left of the budget, the
 overlay renders a focused window over them instead of the whole list:
@@ -73,16 +80,14 @@ overlay renders a focused window over them instead of the whole list:
    `… N later` below;
 4. when every task is completed, the final window is shown.
 
-At the minimum budget of `3` there is no room for two marker rows, so both
-hidden sides fold into a single bottom `+N more` summary — and no active
-strip is hoisted there either, since a strip plus a fold marker would not
-leave a single task row.
+When only two rows remain, one `+N more` label can cover both sides.
+Expanding it restores the original order. With `maxWidgetLines: 3`, the panel
+skips the active strip to leave room for one task and the label.
 
-Use Pi's tool-output expansion shortcut (`ctrl+o` by default) to expand the
-widget and show every task. Collapsing Pi's tool output reapplies the configured
-row budget and its focused window. See
-[configuration.md](./configuration.md#maxwidgetlines) for the budget's floor and
-reload semantics.
+In regular terminals, the counts still appear but the arrows do not. Use
+Pi's tool-output expansion shortcut (`ctrl+o` by default) to show all panel
+tasks. Closing the panel or toggling global expansion resets the sections.
+See [configuration](./configuration.md#maxwidgetlines) for the row limit.
 
 ## Completed tasks fading out
 
@@ -111,8 +116,8 @@ fullscreen still offers `Click to expand`. In regular terminal mode or on a
 host without mouse dispatch, the same row shows only the keyboard shortcut or,
 if disabled, a static `collapsed` label.
 
-Expanded task rows, blank spacer rows, modified clicks, drags and wheel events
-keep their existing behavior.
+Task clicks, blank spacer rows, modified clicks and drags keep their existing
+behavior. Only oversized expanded sections capture the wheel over their tasks.
 
 ## `/todos`
 
