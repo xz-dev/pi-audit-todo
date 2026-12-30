@@ -66,10 +66,12 @@ async function setup(actions: Array<{ action: TaskAction; [k: string]: unknown }
 		invalidate: () => void;
 		handleMouse?: (event: TuiMouseEvent) => { handled?: boolean } | undefined;
 	};
-	const tui: { mode?: TUI["mode"]; requestRender: () => void } = { mode: "fullscreen", requestRender: vi.fn() };
+	const tui: { mode?: TUI["mode"]; terminal?: { rows: number }; requestRender: () => void } = {
+		mode: "fullscreen", requestRender: vi.fn(),
+	};
 	const widget = factory(tui, theme);
 	widget.render(120);
-	return { widget, tui, overlay };
+	return { widget, tui, overlay, ui, tool, ctx };
 }
 
 const twoTasks = [
@@ -89,6 +91,184 @@ afterEach(() => {
 	__resetState();
 	removeConfigFile();
 	vi.restoreAllMocks();
+});
+
+describe("TodoOverlay — clickable overflow", () => {
+	it("opens each side independently and puts Hide before the revealed tasks", async () => {
+		writeConfigFile(JSON.stringify({ maxWidgetLines: 5 }));
+		const { widget, tui } = await setup([
+			{ action: "create", tasks: ["done", "first", "second", "third", "last"].map((subject) => ({ subject })) },
+			{ action: "update", id: 1, status: "completed" },
+		]);
+		const folded = widget.render(120);
+		expect(folded.slice(1, -1)).toEqual([
+			"├─ ▸ … 1 earlier", "├─ ○ first", "├─ ○ second", "└─ ▸ … 2 later (2 pending)",
+		]);
+		const later = headingClick({ y: 4, x: visibleWidth(folded[4]) - 1 });
+		expect(widget.handleMouse?.(later)).toEqual({ handled: true });
+		expect(tui.requestRender).toHaveBeenCalledWith(true);
+		expect(widget.handleMouse?.(later)).toBeUndefined();
+		expect(widget.render(120).slice(1, -1)).toEqual([
+			"├─ ▸ … 1 earlier", "├─ ○ first", "├─ ○ second", "├─ ▾ Hide 2", "├─ ○ third", "└─ ○ last",
+		]);
+		expect(widget.handleMouse?.(headingClick({ y: 1 }))).toEqual({ handled: true });
+		expect(widget.render(120).slice(1, -1)).toEqual([
+			"├─ ▾ Hide 1", "├─ ✓ done", "├─ ○ first", "├─ ○ second", "├─ ▾ Hide 2", "├─ ○ third", "└─ ○ last",
+		]);
+		expect(widget.handleMouse?.(headingClick({ y: 4 }))).toBeUndefined();
+		expect(widget.handleMouse?.(headingClick({ y: 5 }))).toEqual({ handled: true });
+		expect(widget.render(120).slice(1, -1)).toEqual(["├─ ▾ Hide 1", "├─ ✓ done", ...folded.slice(2, -1)]);
+		expect(widget.handleMouse?.(headingClick({ y: 1 }))).toEqual({ handled: true });
+		expect(widget.render(120)).toEqual(folded);
+	});
+	it("includes pending and completed rows behind an overflowing active strip", async () => {
+		writeConfigFile(JSON.stringify({ maxWidgetLines: 4 }));
+		const { widget } = await setup([
+			{ action: "create", tasks: ["build", "test", "lint", "docs", "ship", "tag"].map((subject) => ({ subject })) },
+			{ action: "update", id: 1, status: "completed" },
+			{ action: "update", id: 2, status: "in_progress" },
+			{ action: "update", id: 3, status: "in_progress" },
+			{ action: "update", id: 4, status: "completed" },
+		]);
+		const folded = widget.render(120);
+		expect(folded[2]).toContain("+5 more (1 processing, 2 pending)");
+		const marker = headingClick({ y: 2 });
+		widget.handleMouse?.(marker);
+		expect(widget.render(120).slice(1, -1)).toEqual([
+			"├─ ◐ test", "├─ ▾ Hide 5", "├─ ◐ lint", "├─ ✓ build", "├─ ✓ docs", "├─ ○ ship", "└─ ○ tag",
+		]);
+		widget.handleMouse?.(marker);
+		expect(widget.render(120)).toEqual(folded);
+	});
+
+	it("unfolds both sides of a combined marker in order without duplicating the focus row", async () => {
+		writeConfigFile(JSON.stringify({ maxWidgetLines: 3 }));
+		const { widget, tui } = await setup([
+			...twoTasks,
+			{ action: "create", subject: "c" },
+			{ action: "update", id: 1, status: "completed" },
+			{ action: "update", id: 3, status: "in_progress" },
+		]);
+		const folded = widget.render(120);
+		expect(folded[2]).toBe("└─ ▸ +2 more (1 processing)");
+		const click = headingClick({ y: 2 });
+		for (const event of [{ ...click, x: visibleWidth(folded[2]) }, { ...click, ctrl: true }, { ...click, y: 3 }]) {
+			expect(widget.handleMouse?.(event)).toBeUndefined();
+		}
+		widget.handleMouse?.(click);
+		expect(widget.render(120).slice(1, -1)).toEqual(["├─ ▾ Hide 2", "├─ ✓ a", "├─ ○ b", "└─ ◐ c"]);
+		expect(widget.handleMouse?.(click)).toBeUndefined();
+		widget.handleMouse?.(headingClick({ y: 1 }));
+		expect(widget.render(120)).toEqual(folded);
+		tui.mode = "regular";
+		expect(widget.render(120)[2]).toBe("└─ +2 more (1 processing)");
+		expect(widget.handleMouse?.(click)).toBeUndefined();
+	});
+
+	it("scrolls only revealed rows when the dock is too short and keeps Hide in view", async () => {
+		const { widget, tui, ui } = await setup([
+			{ action: "create", tasks: Array.from({ length: 28 }, (_, i) => ({ subject: `task ${i + 1}` })) },
+			{ action: "update", id: 1, status: "completed" },
+			{ action: "update", id: 2, status: "completed" },
+			{ action: "update", id: 3, status: "completed" },
+		]);
+		tui.terminal = { rows: 24 };
+		const folded = widget.render(100);
+		const later = headingClick({ y: 11 });
+		const wheel = (y: number, wheelDelta: number) => widget.handleMouse?.(headingClick({
+			type: "wheel", button: "none", y, wheelDelta,
+		}));
+		widget.handleMouse?.(later);
+		const first = widget.render(100);
+		expect(first[11]).toContain("Hide 16   ↕ 1–4/16");
+		expect(first[12]).toContain("task 13");
+		expect(first.at(-2)).toContain("task 16");
+		for (const row of [0, 1, 10, 11, 16]) expect(wheel(row, 1)).toBeUndefined();
+		expect(wheel(12, 2)).toEqual({ handled: true });
+		expect(widget.render(100)[11]).toContain("3–6/16");
+		wheel(12, -2);
+		for (const start of [5, 9, 13]) {
+			wheel(15, 6);
+			expect(widget.render(100)[11]).toContain(`↕ ${start}–`);
+		}
+		const end = widget.render(100);
+		expect(end[11]).toBe("├─ ▾ Hide 16   ↕ 13–16/16");
+		expect(end.at(-2)).toBe("└─ ○ task 28");
+		for (const start of [9, 5, 1]) {
+			wheel(12, -6);
+			expect(widget.render(100)[11]).toContain(`↕ ${start}–`);
+		}
+		expect(widget.render(100)).toEqual(first);
+		ui.getEditorText = () => "one\ntwo\nthree\nfour\nfive";
+		const shorter = widget.render(100);
+		const hide = shorter.findIndex((line) => line.includes("Hide"));
+		expect(shorter.length).toBeLessThan(first.length);
+		for (let i = 0; i < 20; i++) wheel(hide + 1, 6);
+		expect(widget.render(100).at(-2)).toContain("task 28");
+		ui.getEditorText = () => "";
+		tui.terminal.rows = 50;
+		expect(widget.render(100)[11]).toBe("├─ ▾ Hide 16");
+		expect(wheel(12, 1)).toBeUndefined();
+		widget.handleMouse?.(later);
+		expect(widget.render(100)).toEqual(folded);
+	});
+
+	it("keeps a combined section scrollable when the focus row moves under the pointer", async () => {
+		writeConfigFile(JSON.stringify({ maxWidgetLines: 3 }));
+		const { widget, tui } = await setup([
+			{ action: "create", tasks: ["a", "b", "c", "d", "e", "f"].map((subject) => ({ subject })) },
+			{ action: "update", id: 1, status: "completed" },
+		]);
+		tui.terminal = { rows: 13 };
+		const folded = widget.render(100);
+		widget.handleMouse?.(headingClick({ y: 2 }));
+		expect(widget.render(100).slice(2, -1)).toEqual(["├─ ✓ a", "├─ ○ b", "└─ ○ c"]);
+		const wheel = headingClick({ type: "wheel", button: "none", y: 2, wheelDelta: 2 });
+		widget.handleMouse?.(wheel);
+		widget.handleMouse?.(wheel);
+		expect(widget.render(100).slice(2, -1)).toEqual(["├─ ○ b", "├─ ○ e", "└─ ○ f"]);
+		expect(widget.handleMouse?.({ ...wheel, wheelDelta: -2 })).toEqual({ handled: true });
+		widget.handleMouse?.({ ...wheel, wheelDelta: -2 });
+		expect(widget.render(100)[2]).toContain("✓ a");
+		widget.handleMouse?.(headingClick({ y: 1 }));
+		expect(widget.render(100)).toEqual(folded);
+	});
+
+	it("does not transfer expansion from active overflow to a new combined window", async () => {
+		writeConfigFile(JSON.stringify({ maxWidgetLines: 4 }));
+		const { widget, tool, ctx } = await setup([
+			{ action: "create", tasks: ["a", "b", "c", "d"].map((subject) => ({ subject })) },
+			{ action: "update", id: 1, status: "in_progress" },
+			{ action: "update", id: 2, status: "in_progress" },
+		]);
+		widget.handleMouse?.(headingClick({ y: 2 }));
+		expect(widget.render(120)[2]).toContain("Hide 3");
+		await tool.execute?.("tc", { action: "update", id: 2, status: "completed" } as never, undefined, undefined, ctx as never);
+		expect(widget.render(120)[3]).toContain("+2 more (1 pending)");
+	});
+
+	it("refreshes counts and drops click targets when overflow disappears or Pi expands all tools", async () => {
+		writeConfigFile(JSON.stringify({ maxWidgetLines: 3 }));
+		const { widget, ui, tool, ctx } = await setup([...twoTasks, { action: "create", subject: "c" }]);
+		const marker = headingClick({ y: 2 });
+		widget.handleMouse?.(marker);
+		expect(widget.render(120)[2]).toContain("Hide 2");
+		const change = async (status: string) =>
+			tool.execute?.("tc", { action: "update", id: 3, status } as never, undefined, undefined, ctx as never);
+		await change("completed");
+		expect(widget.render(120)[4]).toContain("✓ c");
+		widget.handleMouse?.(marker);
+		expect(widget.render(120)[2]).toContain("… 2 later (1 pending)");
+		widget.handleMouse?.(marker);
+		ui.getToolsExpanded = () => true;
+		expect(widget.render(120)[2]).toContain("○ b");
+		expect(widget.handleMouse?.(marker)).toBeUndefined();
+		ui.getToolsExpanded = () => false;
+		expect(widget.render(120)[2]).toContain("… 2 later (1 pending)");
+		await change("deleted");
+		expect(widget.render(120)[2]).toContain("○ b");
+		expect(widget.handleMouse?.(marker)).toBeUndefined();
+	});
 });
 
 describe("TodoOverlay — header click toggles the panel", () => {

@@ -199,7 +199,7 @@ describe("TodoOverlay — overflow focus window", () => {
 		expect(lines[1]).toContain("t1");
 		expect(lines[10]).toContain("t10");
 		expect(lines[11]).toContain("└─");
-		expect(lines[11]).toContain("… 2 later");
+		expect(lines[11]).toContain("… 2 later (2 pending)");
 		expect(lines.join("\n")).not.toContain("t11");
 		expect(lines.join("\n")).not.toContain("earlier");
 	});
@@ -237,7 +237,7 @@ describe("TodoOverlay — overflow focus window", () => {
 		const { widget } = await setup(actions);
 		const lines = widget.render(200);
 		expect(lines).toHaveLength(13);
-		expect(lines[1]).toContain("… 2 earlier");
+		expect(lines[1]).toBe("├─ … 2 earlier");
 		expect(lines[2]).toContain("c3");
 		expect(lines[3]).toContain("p4");
 		expect(lines[11]).toContain("p12");
@@ -298,7 +298,7 @@ describe("TodoOverlay — overflow focus window", () => {
 		const { widget } = await setup(actions);
 		const rendered = widget.render(200).join("\n");
 		expect(rendered).toContain("Todos (3/14)");
-		expect(rendered).toContain("… 4 later");
+		expect(rendered).toContain("… 4 later (1 pending)");
 		expect(rendered).toContain("p10");
 		expect(rendered).not.toContain("p11");
 		expect(rendered).not.toContain("c15");
@@ -368,8 +368,8 @@ describe("TodoOverlay — overflow focus window", () => {
 		expect(body).not.toContain("t15");
 	});
 
-	it("renders `… N more active` as the last row when the strip overflows", async () => {
-		// 12 in_progress + 2 pending, budget 11 → cap B-2=9 actives + marker.
+	it("counts all hidden work when the active strip overflows", async () => {
+		// 12 active + 2 pending, budget 11 → 9 visible and 5 behind one marker.
 		writeConfigFile(JSON.stringify({ maxWidgetLines: 12 }));
 		const actions: Array<{ action: TaskAction; [k: string]: unknown }> = [];
 		for (let i = 1; i <= 12; i++) {
@@ -384,7 +384,7 @@ describe("TodoOverlay — overflow focus window", () => {
 		expect(lines[1]).toContain("a1");
 		expect(lines[9]).toContain("a9");
 		expect(lines[10]).toMatch(/^└─/);
-		expect(lines[10]).toContain("… 3 more active");
+		expect(lines[10]).toContain("+5 more (3 processing, 2 pending)");
 		const body = lines.join("\n");
 		expect(body).not.toContain("a10");
 		expect(body).not.toContain("p13");
@@ -405,7 +405,8 @@ describe("TodoOverlay — overflow focus window", () => {
 		const lines = widget.render(200);
 		expect(lines).toHaveLength(4);
 		expect(lines[1]).toContain("p2");
-		expect(lines[2]).toContain("+3 more");
+		// One recent completion and two unfinished tasks are hidden on opposite sides.
+		expect(lines[2]).toContain("+3 more (1 processing, 1 pending)");
 		expect(lines.join("\n")).not.toContain("more active");
 	});
 
@@ -448,7 +449,7 @@ describe("TodoOverlay — overflow focus window", () => {
 		const lines = widget.render(200);
 		expect(lines).toHaveLength(4);
 		expect(lines[1]).toContain("p3");
-		expect(lines[2]).toContain("+4 more");
+		expect(lines[2]).toContain("+4 more (2 pending)");
 		expect(lines.join("\n")).not.toContain("earlier");
 		expect(lines.join("\n")).not.toContain("later");
 	});

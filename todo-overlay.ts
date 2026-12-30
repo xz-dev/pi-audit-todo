@@ -3,10 +3,9 @@
  *
  * Lifecycle controller for Pi's `setWidget` contract: factory-form
  * registration in widgetContainerAbove, register-once + requestRender()
- * refresh, configurable collapse-not-scroll (default 12 content rows via
- * getMaxWidgetLines(); plus a trailing spacer row so the widget renders up
- * to 13 lines), Pi tool-output expansion awareness, auto-hide when empty, off when
- * getMaxWidgetLines() is 0.
+ * refresh, configurable compact layout (default 12 content rows plus a
+ * trailing spacer), independent overflow sections, Pi tool-output expansion
+ * awareness, auto-hide when empty, off when getMaxWidgetLines() is 0.
  *
  * Reads live state via `getRenderState()` (the ctx-less foreground slot) at render
  * time — NEVER `replayFromBranch` from `tool_execution_end` (branch is stale;
@@ -14,10 +13,10 @@
  */
 
 import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
-import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { TuiAltScreen, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { type TUI, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { COLLAPSE_KEY_OFF, getMaxWidgetLines, resolveCollapseKey } from "./config.ts";
-import { t } from "./state/i18n-bridge.ts";
+import { formatStatusLabel, t } from "./state/i18n-bridge.ts";
 import {
 	KEEP_RECENT_COMPLETED,
 	selectActivePartition,
@@ -26,34 +25,39 @@ import {
 	selectOverlayTasks,
 	selectShowTaskIds,
 	selectTodoCounts,
+	type TodoCounts,
 } from "./state/selectors.ts";
 import { getRenderState } from "./state/store.ts";
+import type { Task } from "./tool/types.ts";
 import { formatOverlayTaskLine } from "./view/format.ts";
 
 const WIDGET_KEY = "rpiv-todos";
-
-/** Local row index of the heading inside the rendered widget. */
-const HEADING_ROW = 0;
-const EXPAND_HINT_ROW = 1;
 
 // English fallbacks for localized overlay chrome strings.
 const OVERLAY_HEADING = "Todos";
 const OVERLAY_MORE = "more";
 const OVERLAY_EARLIER = "… {count} earlier";
 const OVERLAY_LATER = "… {count} later";
-const OVERLAY_MORE_ACTIVE = "… {count} more active";
+const OVERLAY_PROCESSING = "processing";
+const OVERLAY_HIDE = "Hide {count}";
 const OVERLAY_EXPAND_HINT = "{key} to expand";
 const OVERLAY_CLICK_TO_EXPAND = "Click to expand";
 const OVERLAY_CLICK_OR_KEY = "Click to expand or press {key}";
 const OVERLAY_COLLAPSED = "collapsed";
 
-/** Localized overflow marker with the {count} placeholder spliced (same pattern as overlay.expandHint's {key}). */
-function formatOverflowMarker(
-	key: "overlay.earlier" | "overlay.later" | "overlay.moreActive",
-	fallback: string,
-	count: number,
-): string {
-	return t(key, fallback).replace("{count}", String(count));
+// One transcript row, the heading, both widget spacers, two editor borders and two footer rows.
+const FIXED_ROWS = 8;
+type Section = "earlier" | "later" | "active" | "combined";
+type MouseTarget = { width: number; section?: Section } | { scroll: Section; size: number; limit: number };
+
+function formatOverflowMarker(section: Section, { total, inProgress, pending }: TodoCounts): string {
+	const label = section === "active" || section === "combined"
+		? `+${total} ${t("overlay.more", OVERLAY_MORE)}`
+		: t(`overlay.${section}`, section === "earlier" ? OVERLAY_EARLIER : OVERLAY_LATER).replace("{count}", String(total));
+	const details = [];
+	if (inProgress) details.push(`${inProgress} ${t("overlay.processing", OVERLAY_PROCESSING)}`);
+	if (pending) details.push(`${pending} ${formatStatusLabel("pending")}`);
+	return details.length ? `${label} (${details.join(", ")})` : label;
 }
 
 export class TodoOverlay {
@@ -61,6 +65,9 @@ export class TodoOverlay {
 	private widgetRegistered = false;
 	private tui: TUI | undefined;
 	private collapsed = false;
+	private openSections = new Map<Section, number>();
+	private extraDockRows = 0;
+	private readonly targets = new Map<number, MouseTarget>();
 
 	setUICtx(ctx: ExtensionUIContext): void {
 		// Identity-compare so repeat session_start handlers are idempotent;
@@ -91,20 +98,12 @@ export class TodoOverlay {
 				WIDGET_KEY,
 				(tui, factoryTheme) => {
 					this.tui = tui;
-					let headingWidth = 0;
-					let hintWidth = 0;
+					this.targets.clear();
+					this.openSections.clear();
 					return {
-						render: (width: number) => {
-							const lines = this.renderWidget(this.uiCtx?.theme ?? factoryTheme, width);
-							headingWidth = visibleWidth(lines[HEADING_ROW] ?? "");
-							hintWidth = this.collapsed ? visibleWidth(lines[EXPAND_HINT_ROW] ?? "") : 0;
-							return lines;
-						},
-						invalidate: () => {
-							// No rendered strings are cached. Pi invalidates on theme changes;
-							// the next render reads uiCtx.theme.
-						},
-						handleMouse: (event: TuiMouseEvent) => this.handleToggleClick(event, headingWidth, hintWidth),
+						render: (width: number) => this.renderWidget(this.uiCtx?.theme ?? factoryTheme, width),
+						invalidate: () => this.targets.clear(),
+						handleMouse: (event: TuiMouseEvent) => this.handleMouse(event),
 					};
 				},
 				{ placement: "aboveEditor" },
@@ -115,19 +114,50 @@ export class TodoOverlay {
 		}
 	}
 
-	/** Keep task rows non-interactive; row 1 only toggles while it shows the collapsed hint. */
-	private handleToggleClick(event: TuiMouseEvent, headingWidth: number, hintWidth: number): TuiMouseEventResult | undefined {
-		if (event.type !== "click" || event.button !== "left") return undefined;
-		if (event.shift || event.alt || event.ctrl) return undefined;
-		if (event.y !== HEADING_ROW && !(this.collapsed && event.y === EXPAND_HINT_ROW)) return undefined;
-		const width = event.y === HEADING_ROW ? headingWidth : hintWidth;
-		if (event.x < 0 || event.x >= width) return undefined;
-		this.toggleCollapse();
+	private bodyCapacity(width: number): number {
+		const rows = this.tui?.terminal?.rows;
+		if (this.tui?.mode !== "fullscreen" || !rows) return Infinity;
+		// Pi's editor grows up to 30% of the screen (at least five lines). Bound work on large pastes.
+		const maxLines = Math.max(5, Math.floor(rows * 0.3));
+		const text = this.uiCtx?.getEditorText?.() ?? "";
+		const lines = text ? wrapTextWithAnsi(text.slice(0, width * maxLines), Math.max(1, width - 2)).length : 1;
+		// The editor captures viewport keys while its menu is open. Allow one row for the position indicator.
+		const focused = (this.tui as TuiAltScreen).getFocusedComponent?.();
+		const menu = focused?.capturesViewportInput && "getAutocompleteMaxVisible" in focused &&
+			typeof focused.getAutocompleteMaxVisible === "function" ? focused.getAutocompleteMaxVisible() + 1 : 0;
+		return Math.max(3, rows - FIXED_ROWS - Math.min(maxLines, lines) - menu);
+	}
+
+	private handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		const target = this.targets.get(event.y);
+		if (!target || event.shift || event.alt || event.ctrl) return undefined;
+		if ("scroll" in target) {
+			if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+			const offset = this.openSections.get(target.scroll) ?? 0;
+			const step = Math.max(-target.size, Math.min(target.size, event.wheelDelta));
+			this.openSections.set(target.scroll, Math.max(0, Math.min(target.limit, offset + step)));
+			return { handled: true };
+		}
+		if (event.type !== "click" || event.button !== "left" || event.x < 0 || event.x >= target.width) return undefined;
+		if (target.section) {
+			if (!this.openSections.size && this.tui?.terminal) {
+				// Account for other widgets below us. Exclude the transcript, heading and spacers.
+				const available = event.screenY - event.y + event.height - 4;
+				this.extraDockRows = Math.max(0, this.bodyCapacity(event.width) - available);
+			}
+			if (!this.openSections.delete(target.section)) this.openSections.set(target.section, 0);
+			this.targets.clear();
+			this.tui?.requestRender(true);
+		} else {
+			this.toggleCollapse();
+		}
 		return { handled: true };
 	}
 
 	toggleCollapse(): void {
 		this.collapsed = !this.collapsed;
+		this.targets.clear();
+		this.openSections.clear();
 		// Forced full redraw on the collapsed↔expanded height step, mirroring the
 		// lane-dock's requestRender(shapeChanged); distinct from the non-forced
 		// requestRender() refresh path in update().
@@ -139,6 +169,10 @@ export class TodoOverlay {
 	}
 
 	private renderWidget(theme: Theme, width: number): string[] {
+		// Rebuild hit targets every frame. Only sections still present can stay open.
+		this.targets.clear();
+		const previouslyOpen = this.openSections;
+		this.openSections = new Map();
 		const maxWidgetLines = getMaxWidgetLines();
 		if (maxWidgetLines === 0) return [];
 
@@ -152,15 +186,21 @@ export class TodoOverlay {
 		const hasActive = selectHasActive(overlayState);
 		const showIds = selectShowTaskIds(overlayState);
 
+		const canClick = this.tui?.mode === "fullscreen";
+		const lines: string[] = [];
+		const appendControl = (text: string, section?: Section) => {
+			const line = truncate(text);
+			if (canClick) this.targets.set(lines.length, { width: visibleWidth(line), section });
+			lines.push(line);
+		};
 		const headingColor = hasActive ? "accent" : "dim";
 		const headingIcon = hasActive ? "●" : "○";
 		const headingText = `${t("overlay.heading", OVERLAY_HEADING)} (${counts.completed}/${counts.total})`;
-		const heading = truncate(`${theme.fg(headingColor, headingIcon)} ${theme.fg(headingColor, headingText)}`);
+		appendControl(`${theme.fg(headingColor, headingIcon)} ${theme.fg(headingColor, headingText)}`);
 
 		// The hint reflects the current TUI mode and configured key at render time.
 		if (this.collapsed) {
 			const key = resolveCollapseKey();
-			const canClick = this.tui?.mode === "fullscreen";
 			const hint =
 				key === COLLAPSE_KEY_OFF
 					? canClick
@@ -170,76 +210,81 @@ export class TodoOverlay {
 							? t("overlay.clickOrKeyToExpand", OVERLAY_CLICK_OR_KEY)
 							: t("overlay.expandHint", OVERLAY_EXPAND_HINT)
 						).replace("{key}", key);
-			return this.withTrailingSpacer([heading, truncate(`${theme.fg("dim", "└─")} ${theme.fg("dim", hint)}`)]);
+			appendControl(`${theme.fg("dim", "└─")} ${theme.fg("dim", hint)}`);
+			return this.withTrailingSpacer(lines);
 		}
 
-		const lines: string[] = [heading];
 		// Budget for content rows (heading + tasks/markers). The rendered widget is
 		// one line taller — withTrailingSpacer() appends a blank row below the panel.
 		// Pi's global tool-output expansion mode is read on every render so its
 		// expand/collapse shortcut also expands this live widget. Optional chaining
 		// preserves compatibility with hosts predating getToolsExpanded().
 		const expanded = this.uiCtx?.getToolsExpanded?.() === true;
-		const bodyBudget = expanded ? overlayTasks.length : maxWidgetLines - 1;
+		const configured = Math.floor(maxWidgetLines) - 1;
+		const capacity = this.bodyCapacity(width);
+		// Leave a row for each side to open. A two-row window has only one marker.
+		let bodyBudget = Math.min(configured, capacity);
+		if (expanded) bodyBudget = overlayTasks.length;
+		else if (overlayTasks.length > bodyBudget) bodyBudget = Math.min(bodyBudget, Math.max(2, capacity - 2));
 
-		// Active strip: all in_progress rows render first so parallel work stays
-		// visible instead of hiding behind the focus window's `… N later` marker.
-		// A degenerate two-row body budget (maxWidgetLines=3) fits only one marker
-		// row and cannot express the active strip PLUS the folded `+N more`
-		// summary, so the strip is skipped there and the window runs over the whole
-		// filtered list exactly like before. Expansion mode shows everything, so
-		// the same strip renders naturally with room for all rows.
+		// Hoist active work unless the window only fits a task and one marker.
+		// Global expansion uses natural order without markers.
 		const { active, rest } =
 			expanded || bodyBudget <= 2 ? { active: [], rest: overlayTasks } : selectActivePartition(overlayTasks);
 
-		// Active overflow: when the strip itself exceeds the budget, cap it at
-		// B-2 rows and spend the last row on a `… N more active` marker — parallel
-		// work still gets priority over the rest of the list, but never breaks
-		// maxWidgetLines. No rest rows render in this mode.
-		if (active.length > 0 && active.length > bodyBudget - 2) {
-			for (const task of active.slice(0, bodyBudget - 2)) {
+		const appendTasks = (tasks: readonly Task[], scroll?: MouseTarget) => {
+			for (const task of tasks) {
+				if (scroll) this.targets.set(lines.length, scroll);
 				lines.push(truncate(`${theme.fg("dim", "├─")} ${formatOverlayTaskLine(task, theme, showIds)}`));
 			}
-			const hiddenActive = active.length - (bodyBudget - 2);
-			const marker = formatOverflowMarker("overlay.moreActive", OVERLAY_MORE_ACTIVE, hiddenActive);
-			lines.push(truncate(`${theme.fg("dim", "└─")} ${theme.fg("dim", marker)}`));
-			return this.withTrailingSpacer(lines);
+		};
+		const appendSection = (section: Section, hidden: Task[], room: number, focus?: { at: number; task: Task }) => {
+			if (!hidden.length) return 0;
+			const offset = canClick ? previouslyOpen.get(section) : undefined;
+			if (offset === undefined) {
+				if (focus) appendTasks([focus.task]);
+				const marker = formatOverflowMarker(section, selectTodoCounts({ tasks: hidden, nextId: snapshot.nextId }));
+				const label = canClick ? `▸ ${marker}` : marker;
+				appendControl(`${theme.fg("dim", "├─")} ${theme.fg(canClick ? "accent" : "dim", label)}`, section);
+				return 0;
+			}
+
+			const size = Math.min(Math.max(1, room), hidden.length);
+			const limit = hidden.length - size;
+			const start = Math.min(offset, limit);
+			this.openSections.set(section, start);
+			const hide = t("overlay.hide", OVERLAY_HIDE).replace("{count}", String(hidden.length));
+			const range = limit ? `   ↕ ${start + 1}–${start + size}/${hidden.length}` : "";
+			appendControl(`${theme.fg("dim", "├─")} ${theme.fg("accent", `▾ ${hide}${range}`)}`, section);
+			const rows = hidden.slice(start, start + size);
+			// Keep the focus task visible in sequence, but exclude it from the hidden count.
+			if (focus) rows.splice(Math.max(0, focus.at - start), 0, focus.task);
+			appendTasks(rows, limit ? { scroll: section, size, limit } : undefined);
+			return size;
+		};
+
+		const spare = capacity - bodyBudget - this.extraDockRows;
+		const activeLimit = bodyBudget - 2;
+		if (active.length > 0 && active.length > activeLimit) {
+			appendTasks(active.slice(0, activeLimit));
+			appendSection("active", active.slice(activeLimit).concat(rest), spare + 1);
+		} else {
+			appendTasks(active);
+			const restBudget = bodyBudget - active.length;
+			const layout = selectOverlayLayout({ tasks: rest, nextId: snapshot.nextId }, restBudget);
+			const before = rest.slice(0, layout.hiddenBefore);
+			const after = rest.slice(rest.length - layout.hiddenAfter);
+			if (before.length && after.length && restBudget < 3) {
+				appendSection("combined", before.concat(after), spare, { at: before.length, task: layout.visible[0] });
+			} else {
+				const reserveLater = after.length && previouslyOpen.has("later") ? 1 : 0;
+				const shown = appendSection("earlier", before, spare - reserveLater);
+				appendTasks(layout.visible);
+				appendSection("later", after, spare - shown);
+			}
 		}
-
-		for (const task of active) {
-			lines.push(truncate(`${theme.fg("dim", "├─")} ${formatOverlayTaskLine(task, theme, showIds)}`));
-		}
-
-		const restState = { tasks: rest, nextId: snapshot.nextId };
-		const restBudget = expanded ? rest.length : bodyBudget - active.length;
-		const layout = selectOverlayLayout(restState, restBudget);
-
-		// Focus-window overflow: one marker row per hidden side. A degenerate
-		// two-row REST budget fits only one marker row, so both hidden sides fold
-		// into a single legacy `+N more` bottom summary instead of breaking the
-		// row cap.
-		const combinedOnly = layout.hiddenBefore > 0 && layout.hiddenAfter > 0 && restBudget < 3;
-		const hiddenBefore = combinedOnly ? 0 : layout.hiddenBefore;
-		const hiddenAfter = combinedOnly ? layout.hiddenBefore + layout.hiddenAfter : layout.hiddenAfter;
-
-		if (hiddenBefore > 0) {
-			const marker = formatOverflowMarker("overlay.earlier", OVERLAY_EARLIER, hiddenBefore);
-			lines.push(truncate(`${theme.fg("dim", "├─")} ${theme.fg("dim", marker)}`));
-		}
-		for (const task of layout.visible) {
-			lines.push(truncate(`${theme.fg("dim", "├─")} ${formatOverlayTaskLine(task, theme, showIds)}`));
-		}
-
-		if (hiddenAfter === 0) {
-			const last = lines.length - 1;
-			lines[last] = lines[last].replace("├─", "└─");
-			return this.withTrailingSpacer(lines);
-		}
-
-		const summary = combinedOnly
-			? `+${hiddenAfter} ${t("overlay.more", OVERLAY_MORE)}`
-			: formatOverflowMarker("overlay.later", OVERLAY_LATER, hiddenAfter);
-		lines.push(truncate(`${theme.fg("dim", "└─")} ${theme.fg("dim", summary)}`));
+		const last = lines.length - 1;
+		lines[last] = lines[last].replace("├─", "└─");
 		return this.withTrailingSpacer(lines);
 	}
 
@@ -261,6 +306,8 @@ export class TodoOverlay {
 		this.widgetRegistered = false;
 		this.tui = undefined;
 		this.uiCtx = undefined;
+		this.targets.clear();
+		this.openSections.clear();
 		this.collapsed = false;
 	}
 }
