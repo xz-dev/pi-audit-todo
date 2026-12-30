@@ -1841,6 +1841,57 @@ it("honors an explicit mid-turn check without repeating the accepted result at t
 	}
 });
 
+it.each([92, 105])("holds loop 90 for minute 40 or the half-loop bound (loop %i)", async (end) => {
+	vi.useFakeTimers();
+	const h = harness();
+	try {
+		await startTimedBoard(h, 89, 30, [[1, 1], [2, 2], [3, 9.9], [4, 9.9]]);
+		h.advance(10 * MINUTE - 10_000);
+		await h.loop();
+		await h.turnStart();
+		expect(h.requests()).toEqual([]);
+		await h.loops(end - 91);
+		expect(h.requests()).toEqual([]);
+		if (end === 92) h.advance(10_000);
+		await h.loop();
+		await h.turnStart();
+		await flush();
+		expect(h.requests()).toEqual([end === 92 ? [1, 2, 3, 4] : [1, 2]]);
+	} finally {
+		await h.close();
+	}
+});
+
+it.each([0, 5])("holds minute 40 for loop 90 or the work-time bound (+%i minutes)", async (extra) => {
+	vi.useFakeTimers();
+	const h = harness();
+	try {
+		h.seedLoops(59);
+		h.pi.appendEntry(CLOCK_ENTRY, MINUTE);
+		h.board([row(1)]);
+		h.pi.appendEntry(CLOCK_ENTRY, 20 * MINUTE);
+		h.board([row(1), row(2)]);
+		h.seedLoops(28);
+		h.pi.appendEntry(CLOCK_ENTRY, 30 * MINUTE);
+		await h.start();
+		await h.loop();
+		await h.turnStart();
+		h.respond((opts) => ({ items: requested(opts).map((id) => keep(id)) }));
+		await h.startWork();
+		h.advance(10 * MINUTE);
+		await h.loop(); // At 89 only #1 is due; #2 reaches age 31 at 90.
+		await h.turnStart();
+		expect(h.requests()).toEqual([]);
+		if (extra) h.advance(extra * MINUTE);
+		else await h.loop();
+		await h.turnStart();
+		await flush();
+		expect(h.requests()).toEqual([extra ? [1] : [1, 2]]);
+	} finally {
+		await h.close();
+	}
+});
+
 it.each([35, 40])("collects both ages once at loop 90 ending at minute %i", async (minute) => {
 	vi.useFakeTimers();
 	const h = harness();

@@ -27,6 +27,7 @@ import {
 	activeGroup,
 	activeIds,
 	type Baseline,
+	canBatchAtNextGrid,
 	CHECK_INTERVAL,
 	CLOCK_ENTRY,
 	type CheckCursor,
@@ -600,12 +601,15 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		workMs: number,
 		items: boolean,
 		emptyPeriod: EmptyPeriod | undefined,
+		allowBatchWait: boolean,
 	): "blocked" | "handled" | ClaimedInquiry {
 		if (!ctx?.model) return "blocked";
 		const { periodic, concurrent, group } = items
 			? collectTargets(h, workMs)
 			: { periodic: new Set<number>(), concurrent: new Set<number>(), group: [] };
-		const ids = [...new Set([...periodic, ...concurrent])].sort((a, b) => a - b);
+		const selectedIds = new Set([...periodic, ...concurrent]);
+		if (allowBatchWait && selectedIds.size && canBatchAtNextGrid(h, workMs, schedule, selectedIds)) return "blocked";
+		const ids = [...selectedIds].sort((a, b) => a - b);
 		// An open loop can still make work due when it closes; do not spend the check before then.
 		if (!ids.length && !emptyPeriod) return h.hasOpenLoop ? "blocked" : "handled";
 		if (!h.closedAnchor) return "blocked";
@@ -713,7 +717,8 @@ export function installTodoAudit(pi: ExtensionAPI, refresh: () => Promise<void>,
 		const delay = localDelay ?? h.delay;
 		if (delay && h.loops - delay.loops < CHECK_INTERVAL && workMs - delay.workMs < RETRY_WORK_MS) return;
 		const before: Schedule = { ...schedule };
-		const outcome = claim(h, workMs, items, due.omission);
+		const allowBatchWait = !explicit && !initial && !due.omission && !schedule.unexamined;
+		const outcome = claim(h, workMs, items, due.omission, allowBatchWait);
 		if (outcome === "blocked") return outcome;
 		if (items) schedule = { ...schedule, loops: h.loops, workMs, initial: undefined, unexamined: undefined };
 		if (due.omission) schedule = { ...schedule, omissionLoops: h.loops };

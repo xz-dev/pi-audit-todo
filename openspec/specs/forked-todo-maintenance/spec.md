@@ -339,6 +339,12 @@ Only an owning main agent's real ordinary turn_start, including a tool-driven ne
 - **WHEN** a branch pauses at 36 minutes of accrued work and resumes after an hour offline
 - **THEN** the next time boundary remains 40 accrued minutes, not 46. The initial check does not change that grid.
 
+#### Scenario: Nearby ordinary checkpoints can share more items
+- **WHEN** one ordinary grid has crossed and the other is at most half its interval ahead, and waiting would add a distinct eligible ID to a nonempty batch
+- **THEN** the scheduler SHALL leave the cursor unchanged and reconsider the live board at subsequent main starts, without queuing requests or admitting projected IDs early
+- **AND** it SHALL stop waiting when both grids cross, waiting no longer adds an ID, or the first grid advances half its interval past the crossing (15 loops or 5 work minutes)
+- **AND** initial checks, explicit checks, due omissions and retries of unexamined work SHALL NOT wait for alignment.
+
 #### Scenario: Missed checkpoints accumulate work rather than requests
 - **WHEN** checks are blocked at minutes 40 and 50 and a permitted main turn starts at 53
 - **THEN** one inquiry covers all still-eligible work including later arrivals, without replaying two checks or waiting for 60. After failure the same rule applies at a start permitted by backoff.

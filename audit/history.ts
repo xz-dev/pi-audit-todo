@@ -443,9 +443,20 @@ export function reviewBaseline(history: History, item: ItemRevision): Baseline |
 	return { loops: Math.max(review.loops, item.loops), workMs: Math.max(review.workMs, item.workMs) };
 }
 
-export function dueItems(history: History, workMs: number): ItemRevision[] {
+export function canBatchAtNextGrid(history: History, workMs: number, cursor: CheckCursor, selected: Set<number>): boolean {
+	// The crossed grid bounds the wait even if the other clock stops advancing.
+	const loopsLeft = nextCheckpoint(cursor.loops) - history.loops;
+	const timeLeft = nextCheckpoint(cursor.workMs, WORK_CHECK_INTERVAL_MS) - workMs;
+	if ((loopsLeft > 0) === (timeLeft > 0)) return false;
+	if (loopsLeft <= -CHECK_INTERVAL / 2 || loopsLeft > CHECK_INTERVAL / 2) return false;
+	if (timeLeft <= -WORK_CHECK_INTERVAL_MS / 2 || timeLeft > WORK_CHECK_INTERVAL_MS / 2) return false;
+	const projected = dueItems(history, workMs + Math.max(0, timeLeft), history.loops + Math.max(0, loopsLeft));
+	return projected.some(({ task }) => !selected.has(task.id));
+}
+
+export function dueItems(history: History, workMs: number, loops = history.loops): ItemRevision[] {
 	return [...history.items.values()].filter((item) => {
 		const base = reviewBaseline(history, item);
-		return base && (history.loops - base.loops > LOOP_LIMIT || workMs - base.workMs > WORK_LIMIT_MS);
+		return base && (loops - base.loops > LOOP_LIMIT || workMs - base.workMs > WORK_LIMIT_MS);
 	});
 }
